@@ -16,8 +16,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#include "rdna_side.cuh"
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
 #endif
@@ -32,6 +34,9 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_side_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_side_on();
+bool rdna_side_on_bit(int bit);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
@@ -390,6 +395,7 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
+    if (w2v == nullptr && side::mmvq(type, w, xq, y, n_in, n_out, ncols, stream)) return true;   // STRATA_SIDE & 1
     if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
@@ -437,6 +443,7 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
+    if (w2v == nullptr && side::mmvq(14, w, xq, y, n_in, n_out, ncols, stream)) return true;   // STRATA_SIDE & 1
     if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
@@ -481,6 +488,12 @@ bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n
     return true;
 }
 
+bool rdna_side_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    return side::mmvq(type, w, xq, y, n_in, n_out, ncols, stream);
+}
+bool rdna_side_on() { return side::on(); }
+bool rdna_side_on_bit(int bit) { return side::on(bit); }
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -489,6 +502,9 @@ bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, cons
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_side_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_side_on() { return false; }
+bool rdna_side_on_bit(int) { return false; }
 
 #endif
 
