@@ -6,6 +6,9 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "s26_tsum.cuh"
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+#include "rdna_side_df.cuh"   // STRATA_SIDE & 16: sideways Q4_0 GEMM for DFlash2
+#endif
 
 #if !defined(__HIPCC__)
 #include <cuda_bf16.h>
@@ -21,6 +24,7 @@
 #include <string>
 
 namespace strata::kernels {
+bool rdna_side_on_bit(int bit);   // rdna_mmvq.cu
 namespace {
 
 constexpr int HD = kDf2Hd;
@@ -1876,6 +1880,21 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
             check("gemm8_tc");
         }
         return;
+    }
+#endif
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    if (mats[0].q4 && g_gemm_variant == 0 && rdna_side_on_bit(16)) {   // STRATA_SIDE & 16 (gfx103x)
+        static const int rf = [] { const char* e = std::getenv("STRATA_DF2_SIDE_R"); return e ? std::atoi(e) : 0; }();
+        static bool said = false;
+        dfs::Segs ss;
+        ss.n = n;
+        for (int i = 0; i < n; ++i)
+            ss.s[i] = dfs::Seg{reinterpret_cast<const uint8_t*>(segs.s[i].q), reinterpret_cast<const uint16_t*>(segs.s[i].d), segs.s[i].y, segs.s[i].n_out, segs.s[i].row0};
+        if (dfs::launch_gemm4(ss, xqp, xd, n_in, ncols, rows, st, rf)) {
+            if (!said) { said = true; std::fprintf(stderr, "strata dflash2: sideways Q4_0 GEMM active (STRATA_SIDE & 16)\n"); }
+            check("gemm4_side");
+            return;
+        }
     }
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size

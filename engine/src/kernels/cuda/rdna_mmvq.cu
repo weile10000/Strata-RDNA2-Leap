@@ -7,6 +7,8 @@
 //   - rdna_q80_wmma_t8_kernel: T=8..16 Q8_0 x q8_1 direct Wave32 INT8 WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/dflash2.hpp"   // Df2Prog (STRATA_SIDE & 64)
+#include <cstddef>
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -20,6 +22,8 @@
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 #include "rdna_side.cuh"
+#include "rdna_df_skel.cuh"
+#include "rdna_side_dfprog.cuh"   // STRATA_SIDE & 64: DFlash2 resident program
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
 #endif
@@ -494,6 +498,85 @@ bool rdna_side_mmvq(int type, const void* w, const void* xq, float* y, int n_in,
 bool rdna_side_on() { return side::on(); }
 bool rdna_side_on_bit(int bit) { return side::on(bit); }
 
+namespace {
+struct DfProgState {
+    side::dp::LW lw[side::dp::NL];
+    side::dp::Ctl ctl[side::dp::P_COUNT];
+    uint32_t err[4];
+    side::dp::Seg seg[64];
+    uint32_t pfs[side::dp::P_COUNT + 1];
+};
+}  // namespace
+
+bool df2_prog_on() { return side::on(64); }
+void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, const void* head, size_t head_bytes, const float*) {
+    static_assert(sizeof(Df2ProgLayer) == sizeof(side::dp::LW));
+    if (n_layers != side::dp::NL) return nullptr;
+    DfProgState* d = nullptr;
+    if (cudaMalloc((void**) &d, sizeof(DfProgState)) != cudaSuccess) return nullptr;
+    if (cudaMemset(d, 0, sizeof(DfProgState)) != cudaSuccess ||
+        cudaMemcpy((char*) d + offsetof(DfProgState, lw), layers, sizeof(side::dp::LW) * side::dp::NL, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(d);
+        return nullptr;
+    }
+    {
+        using namespace side::dp;
+        DfProgState* h = new DfProgState{};
+        int n = 0; uint32_t at = 0, st[P_COUNT + 1];
+        for (uint32_t& x : st) x = ~0u;
+        auto add = [&](int p, const void* w, size_t b) {
+            if (!w || !b) return;
+            if (st[p] == ~0u) st[p] = at;
+            h->seg[n++] = {(unsigned long long) w, at, (uint32_t) b};
+            at += (uint32_t) ((b + 4095) / 4096);
+        };
+        auto q4 = [](int r, int c) { return (size_t) r * c / 2 + (size_t) r * c / 16; };
+        add(P_FC, fc, q4(N, TAPN));
+        for (int l = 0; l < NL; ++l) { add(P_KV0 + 2 * l, layers[l].k, q4(NKV * HDM, N)); add(P_KV0 + 2 * l, layers[l].v, q4(NKV * HDM, N)); }
+        for (int l = 0; l < NL; ++l) {
+            const Df2ProgLayer& w = layers[l]; const int p = P_L0 + PL * l;
+            add(p, w.akp, q4(DYN, N)); add(p + 2, w.q, q4(N, N)); add(p + 2, w.k, q4(NKV * HDM, N)); add(p + 2, w.v, q4(NKV * HDM, N));
+            add(p + 6, w.o, q4(N, N)); add(p + 8, w.mkp, q4(DYN, N)); add(p + 10, w.gate, q4(I, N)); add(p + 10, w.up, q4(I, N)); add(p + 12, w.down, q4(N, I));
+        }
+        add(P_COUNT, head, head_bytes);
+        h->seg[n] = {0, at, 0};
+        if (st[P_COUNT] == ~0u) st[P_COUNT] = at;
+        for (int p = P_COUNT - 1; p >= 0; --p) if (st[p] == ~0u) st[p] = st[p + 1];
+        for (int p = 0; p < P_COUNT; ++p) h->pfs[p] = st[p] / (NG * 2);
+        h->pfs[P_COUNT] = at / (NG * 2);
+        cudaMemcpy((char*) d + offsetof(DfProgState, seg), (const char*) h + offsetof(DfProgState, seg), sizeof(DfProgState) - offsetof(DfProgState, seg), cudaMemcpyHostToDevice);
+        delete h;
+    }
+    std::fprintf(stderr, "strata side: DFlash2 drafter round runs as one resident program (STRATA_SIDE & 64, WDDM 1.3s watchdog)\n");
+    return d;
+}
+void df2_prog_free(void* state) { if (state) cudaFree(state); }
+unsigned df2_prog_error(void* state) {
+    unsigned e = 0;
+    if (state) cudaMemcpy(&e, ((DfProgState*) state)->err, 4, cudaMemcpyDeviceToHost);
+    return e;
+}
+void df2_prog(const Df2Prog& p, int first, int last, void* stream) {
+    char* d = (char*) p.state;
+    side::dp::Args a{};
+    a.lw = (const side::dp::LW*) (d + offsetof(DfProgState, lw));
+    a.ctl = (side::dp::Ctl*) (d + offsetof(DfProgState, ctl));
+    a.err = (uint32_t*) (d + offsetof(DfProgState, err));
+    a.taps = p.taps; a.n = p.n; a.xqc = p.xqc; a.xdc = p.xdc; a.fc = (const uint8_t*) p.fc; a.fcy = p.fcy; a.g_hidden = p.g_hidden; a.kc = p.kc; a.vc = p.vc;
+    a.pos_ctx = p.pos_ctx; a.rt_ctx = p.rt_ctx; a.tag = p.tag; a.epoch = p.epoch; a.ring_slots = p.ring_slots;
+    a.h = p.h; a.xn = p.xn; a.xqp = p.xqp; a.xdp = p.xdp; a.dyn = p.dyn; a.q = p.q; a.k = p.k; a.v = p.v; a.qn = p.qn; a.kblk = p.kblk; a.o = p.o;
+    a.gate = p.gate; a.up = p.up; a.mlp = p.mlp; a.part = p.part; a.rt_blk = p.rt_blk; a.anchor_pos = p.anchor_pos; a.window = p.window; a.g_in0 = p.g_in0;
+    a.eps = p.eps; a.first = first; a.last = last; a.np = p.np; a.only = nullptr;
+    a.seg = (const side::dp::Seg*) (d + offsetof(DfProgState, seg));
+    a.pfs = (const uint32_t*) (d + offsetof(DfProgState, pfs));
+    static const uint32_t ahead = [] { const char* e = std::getenv("STRATA_PF_DF"); return e ? (uint32_t) std::atoi(e) * 256u / (side::dp::NG * 2) : 0u; }();
+    a.ahead = ahead;
+    static const int look = [] { const char* e = std::getenv("STRATA_DF2_ATTN_MODE"); return e && e[0] == 'n' ? 8 : 0; }();
+    a.look = look;
+    side::dp::reset(a.ctl, first, last, (cudaStream_t) stream);
+    side::dp::launch(a, (cudaStream_t) stream);
+}
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -505,6 +588,11 @@ bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) 
 bool rdna_side_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_side_on() { return false; }
 bool rdna_side_on_bit(int) { return false; }
+bool df2_prog_on() { return false; }
+void* df2_prog_alloc(const Df2ProgLayer*, int, const void*, const void*, size_t, const float*) { return nullptr; }
+void df2_prog_free(void*) {}
+unsigned df2_prog_error(void*) { return 0; }
+void df2_prog(const Df2Prog&, int, int, void*) {}
 
 #endif
 

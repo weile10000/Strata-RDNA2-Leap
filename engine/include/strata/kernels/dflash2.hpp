@@ -73,6 +73,28 @@ void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.
 struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream);
+/// STRATA_SIDE & 64 (HIP, gfx103x): the round's context update and block layers as ONE resident program (rdna_side_dfprog.cuh).
+struct Df2ProgLayer {
+    const void *akp, *mkp, *q, *k, *v, *o, *gate, *up, *down;
+    const float *base_a, *base_m, *g_post, *g_next, *gq, *gk;
+    float *kring, *vring, *xn_next;
+};
+struct Df2Prog {
+    void* state;
+    const float* taps; int n;
+    int8_t* xqc; float* xdc; const void* fc; float* fcy; const float* g_hidden; float *kc, *vc;
+    const int32_t* pos_ctx; const float* rt_ctx; int64_t* tag; const int32_t* epoch; int ring_slots;
+    float *h, *xn; int8_t* xqp; float* xdp; float* dyn; float *q, *k, *v, *qn, *kblk, *o, *gate, *up, *mlp, *part;
+    const float* rt_blk; const int32_t* anchor_pos; int window; const float* g_in0; float eps;
+    const int32_t* np;
+    int32_t* seen;
+};
+constexpr int kDf2ProgCtxLast = 12, kDf2ProgLast = 83;
+bool df2_prog_on();
+void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, const void* head, size_t head_bytes, const float* g_in0);
+void df2_prog_free(void* state);
+unsigned df2_prog_error(void* state);
+void df2_prog(const Df2Prog& p, int first, int last, void* stream);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
 /// RMS norm (weights gamma) of `rows` rows of N, written to xn (optional) and quantized.

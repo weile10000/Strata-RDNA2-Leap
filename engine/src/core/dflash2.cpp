@@ -52,6 +52,11 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_logd_) cudaFreeHost(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) fr(blob_);
+    if (prog_) {
+        if (const unsigned e = kernels::df2_prog_error(prog_))
+            std::fprintf(stderr, "strata dflash2: resident program watchdog triggered at phase %u (STRATA_SIDE & 64)\n", e & 0xffu);
+        kernels::df2_prog_free(prog_);
+    }
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -603,6 +608,59 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
     return true;
 }
 
+bool Dflash2Drafter::prog_ready() {
+    if (prog_state_ != 0) return prog_state_ > 0;
+    prog_state_ = -1;
+    if (!kernels::df2_prog_on()) return false;
+    try {
+        if (!(N_ == 2048 && I_ == 6144 && L_ == 5 && NH_ == 16 && NKV_ == 2 && HD_ == 128 && group_ == 16 && taps_.size() == 5 && kRows == 8))
+            throw std::runtime_error("pack shape is not the resident program's (2048 / 6144, 16 / 2 heads, group 16, 5 layers, 5 taps)");
+        auto q4 = [&](const std::string& name, int64_t rows, int64_t cols) -> const void* {
+            const Tensor& t = find(name);
+            if (t.dtype != "q4_0" || t.rows != rows || t.cols != cols)
+                throw std::runtime_error(name + " is not a tiled Q4_0 matrix of the program's shape");
+            return blob_ + t.off;
+        };
+        (void) q4("fc.weight", N_, 5 * N_);
+        kernels::Df2ProgLayer lw[5];
+        const int dyn = 4 * N_ / group_, kv = NKV_ * HD_;
+        for (int l = 0; l < L_; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            kernels::Df2ProgLayer& w = lw[l];
+            w.akp = q4(p + "attention_conv.kernel_projection.weight", dyn, N_); w.mkp = q4(p + "mlp_conv.kernel_projection.weight", dyn, N_);
+            w.q = q4(p + "self_attn.q_proj.weight", N_, N_); w.k = q4(p + "self_attn.k_proj.weight", kv, N_); w.v = q4(p + "self_attn.v_proj.weight", kv, N_);
+            w.o = q4(p + "self_attn.o_proj.weight", N_, N_); w.gate = q4(p + "mlp.gate_proj.weight", I_, N_); w.up = q4(p + "mlp.up_proj.weight", I_, N_);
+            w.down = q4(p + "mlp.down_proj.weight", N_, I_);
+            w.base_a = f32(p + "attention_conv.base_kernel"); w.base_m = f32(p + "mlp_conv.base_kernel");
+            w.g_post = f32(p + "post_attention_layernorm.weight");
+            w.g_next = f32(l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight"));
+            w.gq = f32(p + "self_attn.q_norm.weight"); w.gk = f32(p + "self_attn.k_norm.weight");
+            w.kring = static_cast<float*>(kring_[l]); w.vring = static_cast<float*>(vring_[l]); w.xn_next = l + 1 < L_ ? xn_ : fn_;
+        }
+        prog_ = kernels::df2_prog_alloc(lw, L_, q4("fc.weight", N_, 5 * N_), head_w_,
+                                        (size_t) n_dvocab_ * (head_type_ == 14 ? 1680 : head_type_ == 8 ? 2176 : 0),
+                                        f32("layers.0.input_layernorm.weight"));
+        if (prog_ == nullptr) throw std::runtime_error("no memory for its table");
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "strata dflash2: STRATA_SIDE & 64 refused: %s\n", e.what());
+        return false;
+    }
+    prog_state_ = 1;
+    return true;
+}
+
+void Dflash2Drafter::prog_launch(const float* taps, int n, int first, int last, cudaStream_t cs) {
+    kernels::Df2Prog p{};
+    p.state = prog_; p.taps = taps; p.n = n;
+    p.xqc = reinterpret_cast<int8_t*>(xqc_); p.xdc = xdc_; p.fc = blob_ + find("fc.weight").off; p.fcy = fcy_; p.g_hidden = f32("hidden_norm.weight"); p.kc = kc_; p.vc = vc_;
+    p.pos_ctx = d_meta_ + 0; p.rt_ctx = rt_ctx_; p.tag = tag_; p.epoch = d_meta_ + 18; p.ring_slots = kRing;
+    p.h = h_; p.xn = xn_; p.xqp = reinterpret_cast<int8_t*>(xqp_); p.xdp = xdp_; p.dyn = dyn_; p.q = q_; p.k = k_; p.v = v_; p.qn = qn_; p.kblk = kblk_; p.o = o_;
+    p.gate = gate_; p.up = up_; p.mlp = mlp_; p.part = part_; p.rt_blk = rt_blk_; p.anchor_pos = d_meta_ + 17; p.window = window_;
+    p.g_in0 = f32("layers.0.input_layernorm.weight"); p.eps = eps_;
+    p.np = nullptr; p.seen = nullptr;
+    kernels::df2_prog(p, first, last, cs);
+}
+
 bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope) {
     using namespace kernels;
     if (skip_part("ctx")) return true;
@@ -610,6 +668,16 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
         const int tap_n = (int) taps_.size() * N_;
         if (rope) df2_rope_table_inv(d_meta_ + 0, n, rope_inv_, rt_ctx_, cs);
         stamp("df2_rope_table");
+        if (n >= 1 && n <= kRows && prog_ready()) {
+            if (prog_one_) { prog_taps_ = taps; prog_n_ = n; return true; }
+            prog_launch(taps, n, 0, kernels::kDf2ProgCtxLast, cs);
+            stamp("df_prog:ctx");
+            if (log_on_) {
+                cudaMemcpyAsync(h_logq_, xqc_, (size_t) n * N_, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(h_logd_, xdc_, (size_t) n * (N_ / 32) * 4, cudaMemcpyDeviceToHost, cs);
+            }
+            return true;
+        }
         df2_quant_rows(taps, tap_n, n, xqc_, xdc_, cs);
         stamp("df2_quant_rows");
         gemm({"fc.weight"}, {fcy_}, n, cs, xqc_, xdc_);
@@ -640,6 +708,18 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         stamp("df2_rope_table");
         embed_(d_meta_ + 24, B, h_, cs);
         stamp("embed_");
+        if (prog_ready()) {
+            const bool combined = prog_one_ && prog_taps_ != nullptr && prog_n_ >= 1 && prog_n_ <= kRows;
+            prog_launch(combined ? prog_taps_ : nullptr, combined ? prog_n_ : 0,
+                        combined ? 0 : (kernels::kDf2ProgCtxLast + 1), kernels::kDf2ProgLast, cs);
+            stamp("df_prog");
+            if (combined && log_on_) {
+                cudaMemcpyAsync(h_logq_, xqc_, (size_t) prog_n_ * N_, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(h_logd_, xdc_, (size_t) prog_n_ * (N_ / 32) * 4, cudaMemcpyDeviceToHost, cs);
+            }
+            prog_taps_ = nullptr;
+            prog_n_ = 0;
+        } else {
         df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, cs);
         stamp("df2_rms_quant");
         for (int l = 0; l < L_; ++l) {
@@ -679,6 +759,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
+        }
         }
         native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
         df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
@@ -727,7 +808,8 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     static const bool fork_default = true;
 #endif
     static const bool fork_on = [] { const char* e = std::getenv("STRATA_DF2_FORK"); return e && e[0] ? e[0] == '1' : fork_default; }();
-    fork_ = fork_on && prof_ == nullptr && cs2_ != nullptr;
+    prog_one_ = prog_ready();
+    fork_ = !prog_one_ && fork_on && prof_ == nullptr && cs2_ != nullptr;
     if (fork_) {
         cudaEventRecord(ev_fork_, cs_);
         cudaStreamWaitEvent(cs2_, ev_fork_, 0);
@@ -737,6 +819,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     if (ok) ok = record_block(cs_, err, false);
     if (fork_) cudaStreamWaitEvent(cs_, ev_join_, 0);
     fork_ = false;
+    prog_one_ = false;
     cudaGraph_t graph = nullptr;
     cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
