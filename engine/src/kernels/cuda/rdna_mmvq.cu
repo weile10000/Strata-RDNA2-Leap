@@ -534,6 +534,8 @@ DqState* dq_alloc(const Df2ProgLayer* w, const void* fc, const float* g_in0, sid
 }  // namespace
 
 bool df2_prog_on() { return side::on(64); }
+namespace { struct P2Tail { const void* p = nullptr; size_t n = 0; } g_p2tail; }
+void rdna_prog2_tail(const void* p, size_t n) { g_p2tail.p = p; g_p2tail.n = n; }
 void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, const void* head, size_t head_bytes, const float* g_in0) {
     static_assert(sizeof(Df2ProgLayer) == sizeof(side::dp::LW));
     if (n_layers != side::dp::NL) return nullptr;
@@ -563,7 +565,7 @@ void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, c
             add(p, w.akp, q4(DYN, N)); add(p + 2, w.q, q4(N, N)); add(p + 2, w.k, q4(NKV * HDM, N)); add(p + 2, w.v, q4(NKV * HDM, N));
             add(p + 6, w.o, q4(N, N)); add(p + 8, w.mkp, q4(DYN, N)); add(p + 10, w.gate, q4(I, N)); add(p + 10, w.up, q4(I, N)); add(p + 12, w.down, q4(N, I));
         }
-        add(P_COUNT, head, head_bytes);
+        add(P_COUNT, g_p2tail.p ? g_p2tail.p : head, g_p2tail.p ? g_p2tail.n : head_bytes);
         h->seg[n] = {0, at, 0};
         if (st[P_COUNT] == ~0u) st[P_COUNT] = at;
         for (int p = P_COUNT - 1; p >= 0; --p) if (st[p] == ~0u) st[p] = st[p + 1];
@@ -721,6 +723,7 @@ static void prog2_segs(Prog2Ws& w, std::vector<side::lp2::Args>& h) {
         q[P_OUT] = (at + 170) / S; add(a.wout, (size_t) 2048 * 2 * R8);
         hc(1, P_N1, P_D1, P_U1);
         add(a.w8, (size_t) 512 << 10); q[P_RT] = q[P_BELL] = at / S; add(a.shg, (size_t) 512 * R8); add(a.shu, (size_t) 512 * R8); add(a.shd, (size_t) 2048 * 2 * BB(LP_FD)); q[P_GU] = q[P_WAIT] = q[P_DN] = q[P_CB] = at / S; }
+    add(g_p2tail.p, g_p2tail.n);
     v.push_back({0, at, 0}); for (int l = 0; l < 41; ++l) h[(size_t) l].pfe = v.size() <= 1024 ? at / S : 0;
     if (!w.segs && v.size() <= 1024) { w.segs = true; cudaMemcpy(w.seg, v.data(), v.size() * sizeof(Seg), cudaMemcpyHostToDevice); std::fprintf(stderr, "strata side: waiting waves read up to %d MB ahead (%.0f MB of fixed weights a window, %zu tensors; STRATA_PF)\n", prog2_look(), at / 256.0, v.size() - 1); }
 }
@@ -744,6 +747,8 @@ bool rdna_side_mmvq(int, const void*, const void*, float*, int, int, int, void*)
 bool rdna_side_on() { return false; }
 bool rdna_side_on_bit(int) { return false; }
 bool df2_prog_on() { return false; }
+namespace { struct P2Tail { const void* p = nullptr; size_t n = 0; } g_p2tail; }
+void rdna_prog2_tail(const void* p, size_t n) { g_p2tail.p = p; g_p2tail.n = n; }
 void* df2_prog_alloc(const Df2ProgLayer*, int, const void*, const void*, size_t, const float*) { return nullptr; }
 void df2_prog_free(void*) {}
 bool df2_prog_two(const void*) { return false; }
@@ -767,6 +772,7 @@ void rdna_prog2_fold(void*) {}
 unsigned rdna_prog2_error() { return 0; }
 void rdna_prog2_formats(int* f) { for (int i = 0; i < 5; ++i) f[i] = 0; }
 void rdna_prog2_sync() {}
+void rdna_prog2_tail(const void*, size_t) {}
 
 #endif
 

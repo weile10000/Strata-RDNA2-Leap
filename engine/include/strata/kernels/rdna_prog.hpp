@@ -41,4 +41,5 @@ void rdna_prog2_fold(void* stream);
 unsigned rdna_prog2_error();
 void rdna_prog2_formats(int* f);
 void rdna_prog2_sync();
+void rdna_prog2_tail(const void* p, size_t n);
 }  // namespace strata::kernels

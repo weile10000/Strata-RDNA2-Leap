@@ -268,6 +268,44 @@ __global__ void __launch_bounds__(32) h2_exact(const uint8_t* __restrict__ W, co
 __global__ void __launch_bounds__(32) h2_exact_q8_0(const uint8_t* __restrict__ W, const Q81* __restrict__ xq, Work* __restrict__ w, int T, int G, u32 n_out, const int32_t* any) {
     if (any) T = (int) first((u32) *any);
     const int lane = threadIdx.x, g = blockIdx.x;
+    const u32 n0 = first(w->n0);
+    // Shared always-computed rows (e < n0): load each Q8_0 row ONCE and dot against all T tokens in registers.
+    if (n0 > 0) {
+        const u32 m0 = n0 < CAP ? n0 : CAP;
+        for (u32 e = (u32) g; e < m0; e += G) {
+            const u32 row = first(w->list[0][e]);
+            if (row >= n_out) {
+                if (lane == 0) { for (int t = 0; t < T; ++t) w->ex[t][e] = -INF; }
+                continue;
+            }
+            float dw[2];
+            int qw[2][8];
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const int bi = lane + 32 * k;
+                const uint8_t* p = W + (size_t) row * 2176 + (size_t) bi * 34;
+                uint16_t hd;
+                __builtin_memcpy(&hd, p, 2);
+                dw[k] = hf((u32) hd);
+                __builtin_memcpy(qw[k], p + 2, 32);
+            }
+            for (int t = 0; t < T; ++t) {
+                float s = 0.f;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const Q81* x = xq + (size_t) t * 64 + (lane + 32 * k);
+                    int xw[8];
+                    __builtin_memcpy(xw, x->qs, 32);
+                    int acc = 0;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc = dot4(qw[k][j], xw[j], acc);
+                    s += dw[k] * (float) x->d * (float) acc;
+                }
+                const float y = wsum(s);
+                if (lane == 0) w->ex[t][e] = y;
+            }
+        }
+    }
     u32 n[8];
 #pragma unroll
     for (int t = 0; t < 8; ++t) n[t] = first(w->cnt[t]);
@@ -275,7 +313,7 @@ __global__ void __launch_bounds__(32) h2_exact_q8_0(const uint8_t* __restrict__ 
     for (int t = 0; t < 8; ++t) {
         if (t >= T) break;
         const u32 m = n[t] < CAP ? n[t] : CAP;
-        for (u32 e = (u32) ((g + t * 211) % G); e < m; e += G) {
+        for (u32 e = n0 + (u32) ((g + t * 211) % G); e < m; e += G) {
             const u32 row = first(w->list[t][e]);
             if (row >= n_out) { if (lane == 0) w->ex[t][e] = -INF; continue; }
             float s = 0.f;
@@ -514,6 +552,7 @@ H2Head* h2_create(int type, const void* weights, int n_in, int n_out, size_t* by
       const int n0 = main ? nx : nd; std::vector<uint32_t> id((size_t) n_out); for (int r = 0; r < n_out; ++r) id[r] = (uint32_t) r; if (n0) std::partial_sort(id.begin(), id.begin() + n0, id.end(), [&](uint32_t a, uint32_t b) { return len[a] > len[b] || (len[a] == len[b] && a < b); });
       const uint32_t n = (uint32_t) n0; bool k = cudaMemcpy(&h->work->n0, &n, 4, cudaMemcpyHostToDevice) == cudaSuccess; for (int t = 0; t < 8 && n0; ++t) k = k && cudaMemcpy(h->work->list[t], id.data(), (size_t) n0 * 4, cudaMemcpyHostToDevice) == cudaSuccess; if (!k) { (void) cudaGetLastError(); h2_destroy(h); std::fprintf(stderr, "strata h2: off (the list of common words did not arrive)\n"); return nullptr; }
       if (n0) std::fprintf(stderr, "strata h2: the %d longest rows are always computed\n", n0); }
+    if (main) rdna_prog2_tail(h->plane, pl.size());
     double e = 0; for (double v : err) e += v;
     if (bytes) *bytes = pl.size() + rs.size() * 4 + 8192 + sizeof(Work);
     std::fprintf(stderr, main ? "strata h2: the head is a search now: a 2-bit copy of %d %s rows (%.0f MiB, %.3f of a row's energy lost)\n" : "strata h2: so is the drafter's: %d %s rows (%.0f MiB, %.3f lost)\n", n_out, type == 8 ? "Q8_0" : "Q6_K", pl.size() / 1048576.0, e / n_out);
