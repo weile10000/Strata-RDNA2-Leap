@@ -13,6 +13,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/rdna_prog.hpp"
+#include "strata/kernels/rdna_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/pending_cuda_error.hpp"
@@ -843,7 +844,7 @@ Verifier::~Verifier() {
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_,
-                     h_rt_res_, h_rt_, h_rt_log_};
+                     h_rt_res_, h_rt_, h_rt_log_, h_h2_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -1096,6 +1097,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             std::memset(h_rt_log_, 0, (size_t) g.n_layers * 64 * 4);
         }
     }
+    if (ok && strata::kernels::h2_enabled())
+        ok = mapped(sizeof(strata::kernels::H2Shared), (void**) &h_h2_, (void**) &m_h2_);
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
@@ -3268,7 +3271,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
                                              ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                              : nullptr;
-                if (head_->is_split() && T <= head_->max_split_t()) {
+                if (h2_for(T)) {   // STRATA_H2: searched head (T <= kH2MaxT == kFusedGrMaxT: single chunk)
+                    strata::kernels::h2_run(head_->h2(), head_mixed_, xq_, T, m_h2_, m_out_, nf_dst,
+                                            strata::kernels::kNonfiniteBlocks, cs);
+                } else if (head_->is_split() && T <= head_->max_split_t()) {
                     head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                             nf_dst, cs);
                 } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
@@ -3290,7 +3296,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        if (!head_bitplane_used_ && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
+        if (!head_bitplane_used_ && !h2_for(T) && !(head_ != nullptr && head_->loaded() && head_->is_split() && T <= head_->max_split_t())) {
             if (argmax_rows_wanted()) {   // sm_80 to sm_89 (sm_7x opt-in): the pick over many blocks a row (bitwise the one-block kernel's)
                 argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
             } else {
@@ -4015,6 +4021,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
+    if (h_h2_ != nullptr) h2_stage(T, pos0);
     staged_ = false;
     const bool do_ple = ss.ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyLongT * PLE_N_HEADS];
@@ -4400,10 +4407,32 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return true;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    const bool own = head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr);
+    bool redo = own;
+    if (h2_for(T)) {
+        h2_stale_ = true;
+        bool good = !own || (h2_pen_ok() && sampling_.logit_bias == nullptr && !measure && !(spec_q_ != nullptr && spec_nq_ > 0));
+        for (int t = 0; t < T && good; ++t) good = ((volatile uint32_t*) h_h2_->state)[t] < strata::kernels::kH2Pending;
+        redo = !good;
+        static int64_t h2_redo = 0;
+        if (redo && (++h2_redo <= 3 || h2_redo % 1000 == 0))
+            std::fprintf(stderr, "strata h2: window at %lld took the full head (%lld so far)\n", (long long) pos0, (long long) h2_redo);
+        if (!redo) {
+            spec_q_ = nullptr;
+            spec_nq_ = 0;
+            static const bool chk = [] { const char* e = std::getenv("STRATA_H2_CHECK"); return e != nullptr && e[0] == '1'; }();
+            if (chk) h2_check(T, pos0);
+        }
+    }
+    if (redo) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
+        if (hist_d_ != nullptr && hist_h_ != nullptr && hist_len_ > 0) {
+            const OnDevice here(device_);
+            (void) cudaMemcpyAsync(const_cast<int32_t*>(hist_d_), hist_h_, (size_t) T * (size_t) hist_len_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+        }
         SamplerParams sp = sampling_;
+        if (!own) { sp = SamplerParams(); sp.greedy = true; sp.temperature = 0.0f; }
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
         bool judged = false;
@@ -6075,11 +6104,117 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
 }
 
+bool Verifier::h2_for(int T) const {
+    static const bool dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
+    return h_h2_ != nullptr && head_ != nullptr && head_->loaded() && head_->h2() != nullptr &&
+           T >= 1 && T <= strata::kernels::kH2MaxT && !batch_rec_ && !dump;
+}
+
+void Verifier::h2_stage(int T, int64_t pos0) {
+    static const bool lists = [] {
+        const char* t = std::getenv("STRATA_TOP20");
+        const char* c = std::getenv("STRATA_H2_CHECK");
+        return (t != nullptr && *t) || (c != nullptr && c[0] == '1');
+    }();
+    static const bool gum = [] { const char* e = std::getenv("STRATA_SPEC_GUMBEL"); return e != nullptr && e[0] == '1'; }();
+    const bool pen = head_sampling_ && hist_d_ != nullptr && h2_pen_ok();
+    strata::kernels::H2Params p{};
+    p.seed = sampling_.seed; p.counter = (uint64_t) pos0;
+    p.temperature = sampling_.temperature; p.top_p = sampling_.top_p; p.min_p = sampling_.min_p;
+    p.penalty_repeat = pen ? sampling_.penalty_repeat : 1.0f;
+    p.penalty_freq = pen ? sampling_.penalty_freq : 0.0f;
+    p.penalty_present = pen ? sampling_.penalty_present : 0.0f;
+    p.greedy = !head_sampling_ || sampling_.greedy || sampling_.temperature <= 0.0f;
+    p.gumbel = sampling_.gumbel || gum; p.top_k = sampling_.top_k; p.min_keep = sampling_.min_keep;
+    p.hist_len = pen ? hist_len_ : 0;
+    p.want = lists ? strata::kernels::kH2Top : 0;
+    if (pen && hist_h_ != nullptr) {
+        for (int t = 0; t < T && t < strata::kernels::kH2MaxT; ++t)
+            std::memcpy((void*) h_h2_->hist[t], hist_h_ + (size_t) t * (size_t) hist_len_, (size_t) hist_len_ * sizeof(int32_t));
+    }
+    std::memcpy((void*) &h_h2_->p, &p, sizeof p);
+    for (int t = 0; t < strata::kernels::kH2MaxT; ++t) ((volatile uint32_t*) h_h2_->state)[t] = strata::kernels::kH2Pending;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void Verifier::h2_check(int T, int64_t pos0) {
+    static int64_t rows = 0, pick = 0, lost = 0, cands = 0, cmin = 1 << 30, cmax = 0;
+    static double mass = 0, dmax = 0;
+    ensure_full_logits(T, false);
+    const bool pen = head_sampling_ && hist_d_ != nullptr && hist_len_ > 0;
+    if (pen && hist_h_ != nullptr) {
+        const OnDevice here(device_);
+        (void) cudaMemcpyAsync(const_cast<int32_t*>(hist_d_), hist_h_, (size_t) T * (size_t) hist_len_ * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
+    }
+    strata::kernels::SamplerParams sp = sampling_;
+    if (!head_sampling_) { sp = strata::kernels::SamplerParams(); sp.greedy = true; sp.temperature = 0.0f; }
+    else if (h_h2_->p.greedy) { sp.greedy = true; sp.temperature = 0.0f; }
+    sp.counter = (uint64_t) pos0;
+    strata::kernels::sample_tokens(head_logits_, T, (int) n_vocab_, pen ? hist_d_ : nullptr, pen ? hist_len_ : 0, sp, m_h2_->chk, cs_);
+    std::vector<float> h((size_t) T * (size_t) n_vocab_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess || cudaMemcpy(h.data(), head_logits_, h.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return;
+    if (pen && hist_h_ != nullptr) {
+        for (int t = 0; t < T; ++t) {
+            float* l = h.data() + (size_t) t * (size_t) n_vocab_;
+            const int32_t* hr = hist_h_ + (size_t) t * (size_t) hist_len_;
+            for (int i = 0; i < hist_len_; ++i) {
+                const int32_t id = hr[i];
+                if (id < 0 || id >= (int32_t) n_vocab_) continue;
+                bool first_seen = true;
+                for (int j = 0; j < i; ++j) if (hr[j] == id) { first_seen = false; break; }
+                if (!first_seen) continue;
+                int cnt = 1;
+                for (int j = i + 1; j < hist_len_; ++j) if (hr[j] == id) ++cnt;
+                float v = l[id];
+                v = v <= 0.0f ? v * sp.penalty_repeat : v / sp.penalty_repeat;
+                v -= (float) cnt * sp.penalty_freq + sp.penalty_present;
+                l[id] = v;
+            }
+        }
+    }
+    std::vector<int> ix((size_t) n_vocab_);
+    for (int t = 0; t < T; ++t) {
+        const float* l = h.data() + (size_t) t * (size_t) n_vocab_;
+        for (int i = 0; i < (int) n_vocab_; ++i) ix[i] = i;
+        std::partial_sort(ix.begin(), ix.begin() + 20, ix.end(), [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+        double s = 0, gone = 0;
+        for (int i = 0; i < 20; ++i) s += std::exp((double) l[ix[i]] - l[ix[0]]);
+        bool miss = false;
+        for (int i = 0; i < 20; ++i) {
+            bool in = false;
+            for (int j = 0; j < 20 && !in; ++j)
+                if (h_h2_->top[t][j][0] == ix[i]) {
+                    in = true;
+                    float y;
+                    std::memcpy(&y, (void*) &h_h2_->top[t][j][1], 4);
+                    dmax = std::max(dmax, (double) std::fabs(y - l[ix[i]]));
+                }
+            if (!in) { miss = true; gone += std::exp((double) l[ix[i]] - l[ix[0]]) / s; }
+        }
+        ++rows; lost += miss; mass += gone; pick += h_h2_->chk[t] != ((volatile int32_t*) h_out_)[t];
+        const int64_t c = h_h2_->state[t]; cands += c; cmin = std::min(cmin, c); cmax = std::max(cmax, c);
+        if (h_h2_->chk[t] != ((volatile int32_t*) h_out_)[t] && pick <= 10)
+            std::fprintf(stderr, "strata h2: at %lld the search picked %d, the full head %d (top %.3f %.3f, list lost %.5f, %lld candidates)\n",
+                         (long long) pos0 + t, ((volatile int32_t*) h_out_)[t], h_h2_->chk[t], l[ix[0]], l[ix[1]], gone, (long long) c);
+    }
+    if (static int64_t n = 0; ++n % 50 == 0)
+        std::fprintf(stderr, "strata h2 check: %lld rows: %lld picks differ, %lld top-20 lists miss a token (%.2e of the mass a row), logits off by %.4f at most, candidates %lld / %.0f / %lld\n",
+                     (long long) rows, (long long) pick, (long long) lost, mass / rows, dmax, (long long) cmin, (double) cands / rows, (long long) cmax);
+}
+
 void Verifier::ensure_full_logits(int T, bool sync) const {
 #if defined(STRATA_GPU_METAL)
     (void) T;
     (void) sync;
 #else
+    if (h2_stale_ && T > 0) {
+        h2_stale_ = false;
+        const OnDevice here(device_);
+        strata::kernels::native_quantize_q8_1(head_mixed_, xq_, (int) g_->n_embd, T, cs_);
+        strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, T, cs_);
+        if (sync) (void) cudaStreamSynchronize(cs_);
+        return;
+    }
     if (split_logits_materialized_ || head_ == nullptr || !head_->is_split() || T <= 0 || T > head_->max_split_t()) return;
     const OnDevice on_device(device_);
     head_->materialize_logits(head_logits_, T, cs_);

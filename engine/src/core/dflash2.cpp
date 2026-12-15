@@ -10,6 +10,7 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/rdna_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <algorithm>
@@ -60,6 +61,7 @@ Dflash2Drafter::~Dflash2Drafter() {
                          (long long) resident_failures_, resident_failed_ ? "fallback" : "re-enabled");
         kernels::df2_prog_free(prog_);
     }
+    kernels::h2_destroy(dh2_); dh2_ = nullptr;
     if (timing_ && rounds > 0)
         std::fprintf(stderr, "strata dflash2 timing: %.3f ms/round (ctx_wait %.3f, submit %.3f, sync %.3f, readout %.3f, GPU %.3f; rounds %lld)\n",
                      ms_draft / (double) rounds, ms_ctxwait / (double) rounds, ms_submit / (double) rounds,
@@ -459,6 +461,10 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
     if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    static const bool dh2 = [] { const char* e = std::getenv("STRATA_DF2_H2"); return !(e && e[0] == '0'); }();
+    if (dh2 && dh2_ == nullptr && kernels::h2_enabled() && (head_type_ == 14 || head_type_ == 8) && N_ == 2048 && n_dvocab_ < 100000) {
+        size_t b = 0; dh2_ = kernels::h2_create(head_type_, head_w_, N_, (int) n_dvocab_, &b); vram_ += b;
+    }
     bound_ = true;
     return true;
 }
@@ -572,6 +578,14 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         head_rows = (int64_t) vocab.size();
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
+    {
+        static const bool dh2 = [] { const char* e = std::getenv("STRATA_DF2_H2"); return !(e && e[0] == '0'); }();
+        if (dh2 && dh2_ == nullptr && head->h2() != nullptr && hw == head->weights() && dvocab_ == nullptr && kernels::h2_enabled()) {
+            size_t b = 0;
+            dh2_ = kernels::h2_alias(head->h2(), &b);
+            vram_ += b;
+        }
+    }
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
@@ -802,7 +816,9 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, xqp_, xdp_);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
-        if (!skip_part("head")) {
+        const bool h2 = dh2_ != nullptr;
+        if (h2) kernels::h2_top16(dh2_, fn_ + N_, xq_, ndraft_, dvocab_, topval_, toptok_, cs);
+        else if (!skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
             if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
@@ -812,7 +828,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
         }
         stamp("native_mmvq");
-        df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
+        if (!h2) df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);

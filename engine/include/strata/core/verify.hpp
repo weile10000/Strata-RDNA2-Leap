@@ -28,6 +28,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/rdna_head.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -169,10 +170,18 @@ public:
     /// row 0 alone (before 0.1.19) left the drafted rows with unwritten histories.  Null disables the penalties
     /// entirely - the neutral run's sampling call is byte-for-byte what it was.  The engine re-uploads the rows
     /// before every window; the buffer must hold kVerifyMaxT rows and stay alive across the request.
-    void set_history(const int32_t* history, int history_len) {
+    void set_history(const int32_t* history, int history_len, const int32_t* host_history = nullptr) {
         hist_d_ = history;
+        hist_h_ = host_history;
         hist_len_ = history_len;
-        if (next_) next_->set_history(history, history_len);
+        if (next_) next_->set_history(history, history_len, host_history);
+    }
+    bool h2_pen_ok() const {
+        return hist_d_ == nullptr || (hist_h_ != nullptr && hist_len_ >= 0 && hist_len_ <= strata::kernels::kH2MaxHist);
+    }
+    bool h2_stages_history(int T) const {
+        if (next_) return next_->h2_stages_history(T);
+        return h2_for(T) && h2_pen_ok() && sampling_.logit_bias == nullptr;
     }
     /// PROBABILISTIC DRAFT ACCEPTANCE (core/spec_prob.hpp, STRATA_SPEC_PROB=1): for the NEXT run() only, judge the
     /// window's first `n_q` drafts against the drafter's distributions `q` (host memory, n_q rows of kSpecQStride
@@ -602,6 +611,7 @@ private:
         return s;
     }();   ///< greedy by default; per-request via set_sampling
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
+    const int32_t* hist_h_ = nullptr;   ///< host copy of penalty history for STRATA_H2
     const int32_t* spec_q_ = nullptr;   ///< set_spec_q: the drafter's q rows for the next window (host)
     int spec_nq_ = 0;
     bool spec_measure_ = false;   ///< explicit per-call measure borrow
@@ -803,6 +813,11 @@ private:
     int32_t *h_rt_res_ = nullptr, *m_rt_res_ = nullptr;               // STRATA_RT=1: mapped residency table [n_layers * 256]
     uint32_t *h_rt_ = nullptr, *m_rt_ = nullptr;                      // STRATA_RT=1: 3 bands x {count, fsl[64], rtl[63]}
     int32_t *h_rt_log_ = nullptr, *m_rt_log_ = nullptr;               // STRATA_RT=1: mapped router pick log [n_layers * 64]
+    strata::kernels::H2Shared *h_h2_ = nullptr, *m_h2_ = nullptr;     // STRATA_H2=1: mapped search-head params/status
+    mutable bool h2_stale_ = false;                                   // this window's logits were not written (H2 ran)
+    bool h2_for(int T) const;
+    void h2_stage(int T, int64_t pos0);
+    void h2_check(int T, int64_t pos0);
 
     // device
     void* arena_ = nullptr;

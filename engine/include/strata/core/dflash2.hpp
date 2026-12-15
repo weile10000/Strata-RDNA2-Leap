@@ -18,6 +18,8 @@
 
 #include "strata/core/session.hpp"
 
+namespace strata::kernels { struct H2Head; }
+
 #include <cuda_runtime.h>
 
 #include <chrono>
@@ -232,6 +234,7 @@ private:
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     void* prog_ = nullptr;          ///< STRATA_SIDE & 64: resident program state (kernels::df2_prog_alloc)
+    kernels::H2Head* dh2_ = nullptr;   ///< STRATA_H2: the drafter's head as a search (rdna_head.hpp)
     int prog_state_ = 0;            ///< 0 not asked yet, 1 on, -1 off
     bool resident_failed_ = false;  ///< runtime watchdog tripped: bit 64 off for this request, retried next request
     int64_t resident_failures_ = 0; ///< watchdog fallbacks this process
