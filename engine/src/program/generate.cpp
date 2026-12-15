@@ -15510,6 +15510,150 @@ int main(int argc, char** argv) {
                              (long long) drive.d.stale_x);
             return true;
         };
+        // STRATA_RT=1: single-card 4-band LRU read-through in --serve mode (L0-7, L8-19, L20-31, L32-39 -> up to 252 free slots/window)
+        struct {
+            bool on = false;
+            uint32_t clock = 10241;
+            std::vector<uint32_t> used;
+            std::vector<int32_t> who;
+            std::vector<uint8_t> sband;
+            std::vector<std::pair<uint32_t, int32_t>> old[4];
+            int64_t in = 0, full = 0, windows = 0, audits = 0, bad_audits = 0;
+        } rt;
+        auto rt_empty = [&](int b, int n) {
+            uint32_t* f = ver.rt_free(b);
+            int32_t* rres = ver.rt_res();
+            while (n > 0 && f[0] < 63) {
+                if (rt.old[b].empty()) {
+                    for (size_t s = 0; s < rt.who.size(); ++s)
+                        if (rt.who[s] >= 0 && rt.sband[s] == (uint8_t) b) rt.old[b].emplace_back(rt.used[s], (int32_t) s);
+                    if (rt.old[b].empty()) return;
+                    const size_t k = std::min<size_t>(256, rt.old[b].size());
+                    std::partial_sort(rt.old[b].begin(), rt.old[b].begin() + (std::ptrdiff_t) k, rt.old[b].end());
+                    rt.old[b].resize(k);
+                    std::reverse(rt.old[b].begin(), rt.old[b].end());
+                }
+                const auto [u, s] = rt.old[b].back();
+                rt.old[b].pop_back();
+                if (rt.who[(size_t) s] < 0 || rt.used[(size_t) s] != u) continue;
+                const int32_t prev = rt.who[(size_t) s];
+                host_res[(size_t) prev] = strata::core::kNotResident;
+                rres[(size_t) prev] = strata::core::kNotResident;
+                rt.who[(size_t) s] = -1;
+                f[1 + f[0]++] = (uint32_t) s;
+                --n;
+            }
+        };
+        auto rt_audit = [&]() {
+            static const bool on = [] { const char* e = std::getenv("STRATA_RT_CHECK"); return e == nullptr || std::atoi(e) != 0; }();
+            if (!on || !rt.on) return;
+            ++rt.audits;
+            const int32_t* rres = ver.rt_res();
+            int64_t bad_map = 0, dup = 0, free_held = 0, free_dup = 0, stale_log = 0, who_wrong = 0, res_diff = 0, band_err = 0;
+            std::vector<int32_t> holder(rt.who.size(), -1);
+            for (size_t i = 0; i < host_res.size(); ++i) {
+                const int32_t s = host_res[i];
+                if (rres[i] != s) ++res_diff;
+                if (s < 0) continue;
+                if ((size_t) s >= holder.size()) { ++bad_map; continue; }
+                if (holder[(size_t) s] >= 0) ++dup; else holder[(size_t) s] = (int32_t) i;
+                if (rt.who[(size_t) s] != (int32_t) i) ++who_wrong;
+            }
+            std::vector<uint8_t> in_free(rt.who.size(), 0);
+            for (int b = 0; b < 4; ++b) {
+                const uint32_t *f = ver.rt_free(b), *in = ver.rt_log(b);
+                if (f[0] > 63) ++bad_map;
+                for (uint32_t k = 0; k < f[0] && k < 63; ++k) {
+                    const uint32_t s = f[1 + k];
+                    if (s >= in_free.size()) { ++bad_map; continue; }
+                    if (in_free[s]++) ++free_dup;
+                    if (holder[s] >= 0 || rt.who[s] >= 0) ++free_held;
+                    if (rt.sband[s] != (uint8_t) b) ++band_err;
+                }
+                for (int k = 0; k < 63; ++k) stale_log += (in[k] >> 31) != 0;
+            }
+            int64_t who_stale = 0;
+            for (size_t s = 0; s < rt.who.size(); ++s)
+                if (rt.who[s] >= 0 && host_res[(size_t) rt.who[s]] != (int32_t) s) ++who_stale;
+            const bool bad = bad_map || dup || free_held || free_dup || stale_log || who_wrong || who_stale || res_diff || band_err;
+            rt.bad_audits += bad;
+            if (bad && rt.bad_audits <= 20)
+                std::fprintf(stderr, "strata serve rt check: window %lld: BAD - dup=%lld who_wrong=%lld who_stale=%lld free_held=%lld free_dup=%lld stale_log=%lld res_diff=%lld band_err=%lld bad_map=%lld\n",
+                             (long long) rt.audits, (long long) dup, (long long) who_wrong, (long long) who_stale,
+                             (long long) free_held, (long long) free_dup, (long long) stale_log, (long long) res_diff,
+                             (long long) band_err, (long long) bad_map);
+            if ((rt.audits & 1023) == 0)
+                std::fprintf(stderr, "strata serve rt check: %lld windows checked, %lld bad (cached %lld experts, %lld band-full)\n",
+                             (long long) rt.audits, (long long) rt.bad_audits, (long long) rt.in, (long long) rt.full);
+        };
+        auto rt_note = [&](int T_win) {
+            if (!rt.on) return;
+            ++rt.clock;
+            ++rt.windows;
+            const int32_t* plog = ver.rt_pick_log();
+            int32_t* rres = ver.rt_res();
+            if (plog != nullptr) {
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int i = 0; i < 8 * T_win; ++i) {
+                        const int32_t e = plog[l * 64 + i] & 255;
+                        const int32_t s = host_res[(size_t) (l * g.n_expert + e)];
+                        if (s >= 0) rt.used[(size_t) s] = rt.clock;
+                    }
+            }
+            for (int b = 0; b < 4; ++b) {
+                uint32_t *f = ver.rt_free(b), *in = ver.rt_log(b);
+                uint32_t k = 0;
+                for (; k < f[0] && k < 63 && (in[k] >> 31) != 0; ++k) {
+                    const size_t i = (size_t) ((in[k] >> 8) & 0x7fff) * (size_t) g.n_expert + (in[k] & 255);
+                    const uint32_t s = f[1 + k];
+                    in[k] = 0;
+                    host_res[i] = (int32_t) s;
+                    rres[i] = (int32_t) s;
+                    rt.who[s] = (int32_t) i;
+                    rt.used[s] = rt.clock;
+                }
+                if (k != 0) {
+                    rt.in += k;
+                    rt.full += (k == f[0]);
+                    f[0] -= k;
+                    std::memmove(f + 1, f + 1 + k, f[0] * 4);
+                    rt_empty(b, (int) k);
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            rt_audit();
+        };
+        if (strata::core::Verifier::read_through() && ver.rt_res() != nullptr && !host_res.empty()) {
+            if (!drive.d.usage.empty() || !stages.empty() || o.batch > 0 || xcache.segmented()) {
+                std::fprintf(stderr, "strata serve rt: STRATA_RT=1 needs --adapt-swaps 0, single GPU, non-batch, non-elastic VRAM (disabled; residency table still synced)\n");
+                for (int b = 0; b < 4; ++b) ver.rt_free(b)[0] = 0;
+                std::memcpy(ver.rt_res(), host_res.data(), host_res.size() * sizeof(int32_t));
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            } else {
+                rt.on = true;
+                std::memcpy(ver.rt_res(), host_res.data(), host_res.size() * sizeof(int32_t));
+                rt.used.assign((size_t) xcache.slots(), 0);
+                rt.who.assign((size_t) xcache.slots(), -1);
+                rt.sband.assign((size_t) xcache.slots(), 0);
+                for (int64_t s = 0; s < xcache.slots(); ++s)
+                    rt.sband[(size_t) s] = (uint8_t) strata::core::Verifier::rt_slot_band(s, (long long) xcache.slot_room((int32_t) s));
+                for (size_t i = 0; i < host_res.size(); ++i)
+                    if (host_res[i] >= 0) rt.who[(size_t) host_res[i]] = (int32_t) i;
+                for (size_t r = 0; r < profile.size() && r < 10240; ++r) {
+                    const int32_t s = host_res[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second];
+                    if (s >= 0) rt.used[(size_t) s] = (uint32_t) (10240 - r);
+                }
+                const char* e = std::getenv("STRATA_RT_FREE");
+                const int nf = e != nullptr ? std::max(1, std::min(63, std::atoi(e))) : 0;
+                rt_empty(0, nf > 0 ? nf : 48);
+                rt_empty(1, nf > 0 ? nf : 60);
+                rt_empty(2, nf > 0 ? nf : 60);
+                rt_empty(3, nf > 0 ? nf : 48);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                std::fprintf(stderr, "strata serve rt: single-card 4-band LRU read-through active (free slots by band: %u/%u/%u/%u of %lld slots; STRATA_RT=1)\n",
+                             ver.rt_free(0)[0], ver.rt_free(1)[0], ver.rt_free(2)[0], ver.rt_free(3)[0], (long long) xcache.slots());
+            }
+        }
         struct PreLaunchOff {   // the hooks' captures die before the verifiers
             strata::core::Verifier& v;
             std::vector<std::unique_ptr<GpuStage>>& stages;
@@ -15522,8 +15666,15 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
-            ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
+        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || ver.rt_res() != nullptr)) {
+            ver.set_pre_launch([&](cudaStream_t, std::string& e) {
+                const bool ok = res_sync(res_checking, e);
+                if (ok && ver.rt_res() != nullptr && !host_res.empty()) {
+                    std::memcpy(ver.rt_res(), host_res.data(), host_res.size() * sizeof(int32_t));
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                }
+                return ok;
+            });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
                 std::fprintf(stderr, "strata serve: the adaptive tier's evictions reach the device's table before the next "
@@ -16577,6 +16728,7 @@ int main(int argc, char** argv) {
                     drive.d.experts = 0;
                     drive.d.failed = false;
                     wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                    if (wok && rt.on) rt_note(t);
                     char wb[48];
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -20664,6 +20816,7 @@ int main(int argc, char** argv) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
+                    if (rt.on) rt_note(T);
                     if (nonfinite_hit(ver, "prompt")) {   // (its commit is not needed: the next request reads from 0)
                         e = "non-finite logits (#879)";
                         return false;
@@ -23210,6 +23363,7 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
                 }
+                if (rt.on) rt_note(T);
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
