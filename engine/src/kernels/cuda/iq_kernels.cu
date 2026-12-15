@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/rdna_gemm.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -6951,6 +6952,7 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 }
 
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
+    if ((rdna_gemm_bits() & 4) && (L.d_type == 14 || L.gu_type == 14)) return false;
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && ((L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
@@ -6959,6 +6961,7 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
+    if (rdna_gemm_bits() & 4) { rdna_expert_quantize(x, n_rows, n_cols, y, stream); return; }
     if (n_cols % 32 != 0) { std::fprintf(stderr, "native_expert_i8_quantize: %lld columns\n", (long long) n_cols); std::exit(1); }
     i8_quantize_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("native_expert_i8_quantize");
@@ -6986,6 +6989,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
+    if (rdna_experts(L, grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries, x_q8_1, scratch, out, stream)) return;
     if (!native_expert_i8_supported(L)) {
         std::fprintf(stderr, "native_expert_i8: gate/up type %d, down type %d at %lld x %lld is not covered\n", L.gu_type, L.d_type,
                      (long long) L.n_embd, (long long) L.n_ff);

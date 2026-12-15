@@ -78,6 +78,7 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/prefill/i8_group.hpp"
+#include "strata/kernels/rdna_gemm.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/prefill/moe_fp8_mxf_tc.hpp"
 #include "strata/prefill/routed_stream.hpp"
@@ -3976,9 +3977,34 @@ struct ColdTrace {
     }
 };
 ColdTrace g_cold;
+// STRATA_RG_CHECK=1: rdna_gemm.cu's result against the old path's, once a tensor (the first chunk of 64 tokens or more)
+struct RgCheck {
+    std::vector<std::string> seen; std::vector<float> a, b;
+    bool take(const std::string& n, int64_t T) {
+        static const bool on = std::getenv("STRATA_RG_CHECK") != nullptr;
+        if (!on || T < 64 || std::find(seen.begin(), seen.end(), n) != seen.end()) return false;
+        seen.push_back(n); return true;
+    }
+    void get(std::vector<float>& v, const float* Y, int64_t T, int64_t N, int64_t ldy) {
+        cudaDeviceSynchronize(); v.resize((size_t) (T * N)); if (ldy <= 0 || ldy == N) { cudaMemcpy(v.data(), Y, v.size() * 4, cudaMemcpyDeviceToHost); return; }
+        for (int64_t t = 0; t < T; ++t) cudaMemcpy(v.data() + t * N, Y + t * ldy, (size_t) N * 4, cudaMemcpyDeviceToHost);
+    }
+    void say(const std::string& n, int64_t T, int64_t N) {
+        double e = 0, s = 0, worst = 0; for (int64_t t = 0; t < T; ++t) { double et = 0, st = 0; for (int64_t i = t * N; i < (t + 1) * N; ++i) { const double d = (double) b[(size_t) i] - a[(size_t) i]; et += d * d; st += (double) a[(size_t) i] * a[(size_t) i]; } e += et; s += st; worst = std::max(worst, std::sqrt(et / std::max(st, 1e-30))); }
+        std::fprintf(stderr, "strata rg-check: %s T %lld N %lld: error %.3f%%, worst token %.3f%%\n", n.c_str(), (long long) T, (long long) N, 100 * std::sqrt(e / std::max(s, 1e-30)), 100 * worst);
+    }
+} g_rgc;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, bool same_x = false) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
+    if (strata::kernels::rdna_gemm_bits() & 1) {
+        const bool chk = g_rgc.take(name, T);
+        if (chk) { gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx); g_rgc.get(g_rgc.a, Y, T, w->ne1, ldy); }
+        if (strata::kernels::rdna_gemm_native(X, ldx, w->native_type, w->native_data, Y, ldy, T, w->ne1, w->ne0, gm.stream(), same_x)) {
+            if (chk) { g_rgc.get(g_rgc.b, Y, T, w->ne1, ldy); g_rgc.say(name + " type " + std::to_string(w->native_type), T, w->ne1); }
+            return true;
+        }
+    }
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
@@ -5121,7 +5147,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcDown, cs);   // STRATA_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
-                if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
+                const std::string rgn = v.name(half ? "hc.1" : "hc.0");
+                const bool rg_ok = (strata::kernels::rdna_gemm_bits() & 2) && (wd->q8_scale && wu->q8_scale) &&
+                                   wi->kind == core::WeightKind::Bf16InF32 && wi->data && !wi->q8_scale && HC == 4 &&
+                                   ldx == D && m.f16_io && !m.xn16_lo && !m.lo16_lo && !gr_unfused();
+                const bool rg_chk = rg_ok && g_rgc.take(rgn, T);
+                if (rg_chk) {
+                    if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, nullptr, 0, m.cs, xf16)) return false;
+                    gr_silu(m.lo, m.lo16, T, m.cs, nullptr);
+                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, nullptr, 0, m.cs)) return false;
+                    g_rgc.get(g_rgc.a, m.gated, T, D, 0);
+                }
+                const bool rg_hc = rg_ok && strata::kernels::rdna_hc_read(m.xn16, D, 0, wd->data, wd->q8_scale, wu->data, wu->q8_scale,
+                                                                          (const uint16_t*) wi->data, m.gated, m.inj, T, D, LR, m.cs);
+                if (rg_chk && rg_hc) {
+                    g_rgc.get(g_rgc.b, m.gated, T, D, 0); g_rgc.say(rgn, T, D);
+                    g_rgc.get(g_rgc.b, m.inj, T, HC, 0);
+                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, nullptr, 0, m.cs, xf16)) return false;
+                    g_rgc.get(g_rgc.a, m.inj, T, HC, 0); g_rgc.say(rgn + " inject", T, HC);
+                }
+                if (rg_hc) {
+                } else if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with STRATA_HC_REQ8's int8 rows   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D);
                 } else if (wd->q8_scale == nullptr && ldx != D) {
@@ -5134,12 +5180,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     hcd = true;
                 }
-                if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
-                gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                if (!rg_hc && !hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!rg_hc) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
                 pt.mark(kPfHcUp, cs);
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
-                if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                if (!rg_hc && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     static int checks = [] { const char* e = std::getenv("STRATA_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
                     if (checks > 0) {   // the default pair first, kept for the comparison
@@ -5165,12 +5211,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
-                const bool i8um = !upmixed && dense_i8_upmix_req() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo;
+                const bool i8um = !rg_hc && !upmixed && dense_i8_upmix_req() && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo;
                 if (i8um) m.gemm.upmix_once({m.R, m.grs, (const float*) wn->data, m.mixed, m.mixed_bf, m.mixed_h, N});
-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                if (!rg_hc && !upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 if (i8um) upmixed = m.gemm.take_upmixed();
                 pt.mark(kPfHcInj, cs);
-                if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!rg_hc && !hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
@@ -5258,9 +5304,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, true)) return false;
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err, 0, 0, true)) return false;
                     pt.mark(kPfQsaIdxG, cs);   // STRATA_PREFILL_TIMING: "qsa proj" is the k, v and q projections
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (!kva_state_only && !bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
@@ -5674,7 +5720,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // the shared expert and its scalar gate
                     auto shared_expert = [&]() -> bool {
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, true)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
@@ -9404,7 +9450,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                         pt.mark(kPfQsa, cs);
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err, 0, 0, true)) return false;
                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
@@ -9536,7 +9582,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                         route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, true)) return false;
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs);
                         if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
