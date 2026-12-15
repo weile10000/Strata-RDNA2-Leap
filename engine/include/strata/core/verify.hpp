@@ -242,6 +242,9 @@ public:
     /// before it drops a window nobody will read.
     bool commit_deferred() const;
 
+    static bool route_resident();
+    void set_ram_experts(std::vector<std::pair<const uint8_t*, long long>> v) { ram_experts_ = std::move(v); }
+
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
     //
     // A batch window holds S INDEPENDENT sequences, one token each: row s is slot s, at slot s's own position,
@@ -788,6 +791,8 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    bool log_dirty_ = false;   // kept tokens sit in the GDN layers' logs (rdna_prog2), not yet in their states
+    std::vector<std::pair<const uint8_t*, long long>> ram_experts_;   // STRATA_RR=2: per-layer pinned RAM base & stride
 
     // device
     void* arena_ = nullptr;

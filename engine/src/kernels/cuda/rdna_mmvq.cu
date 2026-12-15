@@ -7,6 +7,7 @@
 //   - rdna_q80_wmma_t8_kernel: T=8..16 Q8_0 x q8_1 direct Wave32 INT8 WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/kernels/rdna_prog.hpp"
 #include "strata/kernels/dflash2.hpp"   // Df2Prog (STRATA_SIDE & 64)
 #include <cstddef>
 #define GGML_COMMON_DECL_CUDA
@@ -19,10 +20,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
+#include <vector>
+#include <type_traits>
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 #include "rdna_side.cuh"
-#include "rdna_df_skel.cuh"
+#include "rdna_prog.cuh"
+#define LP_FQ 8
+#define LP_FO 8
+#define LP_FP 8
+#define LP_FD 8
+#define LP_FH 0
+#include "rdna_prog2.cuh"
 #include "rdna_side_dfprog.cuh"   // STRATA_SIDE & 64: DFlash2 resident program
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
@@ -587,6 +597,112 @@ void df2_prog(const Df2Prog& p, int first, int last, void* stream) {
     side::dp::launch(a, (cudaStream_t) stream);
 }
 
+// STRATA_SIDE & 32: the resident GDN layer program
+namespace { struct ProgWs { side::lp::Ctl* ctl = nullptr; uint32_t* err = nullptr; float *xn = nullptr, *xnd = nullptr, *lo = nullptr; int8_t* xnq = nullptr; side::Q81* yq = nullptr; } g_prog[64]; }
+bool rdna_prog_ready() { int d = 0; return side::on(32) && cudaGetDevice(&d) == cudaSuccess && d >= 0 && d < 64 && g_prog[d].ctl != nullptr; }
+static void prog2_init(int d);
+void rdna_prog_init() {
+    int d = 0; if (!side::on(32) || cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64 || g_prog[d].ctl != nullptr) return;
+    const size_t nctl = sizeof(side::lp::Ctl) * side::lp::P_COUNT * 64, sz[7] = {nctl, 64, 8 * 8192 * 4, 8 * 512 * 4, 8 * 256 * 4, 8 * 8192, 8 * 128 * 36}; size_t tot = 0; for (size_t s : sz) tot += (s + 255) & ~(size_t) 255;
+    char* p = nullptr; if (cudaMalloc((void**) &p, tot) != cudaSuccess || cudaMemset(p, 0, tot) != cudaSuccess) return;
+    char* q[7]; for (int i = 0; i < 7; ++i) { q[i] = p; p += (sz[i] + 255) & ~(size_t) 255; }
+    ProgWs& w = g_prog[d]; w.err = (uint32_t*) q[1]; w.xn = (float*) q[2]; w.xnd = (float*) q[3]; w.lo = (float*) q[4]; w.xnq = (int8_t*) q[5]; w.yq = (side::Q81*) q[6]; w.ctl = (side::lp::Ctl*) q[0];
+    std::fprintf(stderr, "strata side: GPU %d: GDN layers run as one resident program (STRATA_SIDE & 32, Q8_0)\n", d);
+    prog2_init(d);
+}
+void rdna_prog_reset(void* stream) { int d = 0; cudaGetDevice(&d); cudaMemsetAsync(g_prog[d].ctl, 0, sizeof(side::lp::Ctl) * side::lp::P_COUNT * 64, (cudaStream_t) stream); }
+unsigned rdna_prog_error() { int d = 0; unsigned e = 0; if (rdna_prog_ready() && cudaGetDevice(&d) == cudaSuccess) cudaMemcpy(&e, g_prog[d].err, 4, cudaMemcpyDeviceToHost); return e; }
+void rdna_prog_launch(const LayerProg& p, int T, void* stream) {
+    int d = 0; cudaGetDevice(&d); const ProgWs& w = g_prog[d]; side::lp::Args a{};
+    for (int h = 0; h < 2; ++h) { a.hc[h].norm = p.hc[h].norm; a.hc[h].down = p.hc[h].down; a.hc[h].sd = p.hc[h].sd; a.hc[h].up = p.hc[h].up; a.hc[h].su = p.hc[h].su; a.hc[h].inj = p.hc[h].inj; }
+    a.R = p.R; a.bo_prev = a.bo = p.bo; a.inj_prev = p.inj1; a.inj[0] = p.inj0; a.inj[1] = p.inj1; a.mixed = p.mixed; a.tap = p.tap; a.tap_stride = p.tap_stride; a.xq[0] = (side::Q81*) p.xq_mixer; a.xq[1] = (side::Q81*) p.xq_ffn;
+    a.wqkv = (const uint8_t*) p.wqkv; a.wz = (const uint8_t*) p.wz; a.wout = (const uint8_t*) p.wout; a.qkv = p.qkv; a.z = p.z; a.hist = p.hist; a.wconv = p.wconv; a.h = p.h; a.wa = p.wa; a.wb = p.wb; a.dt = p.dt; a.ssa = p.ssa; a.gate = p.gate; a.beta = p.beta; a.state = p.state; a.gamma = p.gamma;
+    a.yq = w.yq; a.xn = w.xn; a.xnq = w.xnq; a.xnd = w.xnd; a.lo = w.lo; a.ctl = w.ctl + (size_t) p.layer * side::lp::P_COUNT; a.err = w.err; a.eps = p.eps; a.apply0 = p.apply0; a.commit = p.commit;
+    a.first = p.part == 2 ? side::lp::P_N1 : side::lp::P_N0; a.last = p.part == 1 ? side::lp::P_U0 : side::lp::P_U1;
+    side::lp::launch(a, T, (cudaStream_t) stream);
+}
+
+// STRATA_SIDE & 128: whole layers as resident programs (single-card + UD-Q4_K_M + STRATA_RR=2)
+namespace { constexpr int kTabs = 40, kTabL = 64; struct Prog2Ws { side::lp2::Seg* seg = nullptr; bool segs = false; side::lp2::Args* tab = nullptr; side::lp2::Ctl* ctl = nullptr; uint32_t* err = nullptr; float *logits, *sg, *w, *acc, *hs; uint4* rec; side::Q81 *hq, *hqs; uint2* hl; float *scores, *part, *pm, *pl; uint32_t *sel, *inv; int* lgp; float *lg, *lgc; int8_t* w8 = nullptr; float* s8 = nullptr; _Float16* sh = nullptr; unsigned long long i8 = 0; unsigned long long* prof = nullptr; int used = 0; std::vector<side::lp2::Args> host[kTabs]; bool dirty[kTabs] = {}; } g_prog2[64]; }
+bool rdna_prog2_on() { return side::on(128) && rdna_prog_ready(); }
+static uint32_t prog2_pfw() { static const uint32_t w = [] { const char* e = std::getenv("STRATA_PF_WAVES"); const int v = e ? std::atoi(e) : 1; return (uint32_t) (v < 1 ? 1 : v > side::lp2::PFW ? side::lp2::PFW : v); }(); return w; }
+static int prog2_look() { static const int mb = [] { const char* e = std::getenv("STRATA_PF"); return e ? std::atoi(e) : 0; }(); return mb; }
+static size_t prog2_rows8(int l) { return (size_t) l * 257 + (size_t) (l / 4) * 640; }
+static void prog2_init(int d) {
+    using namespace side::lp2; Prog2Ws& w = g_prog2[d]; if (!side::on(128) || w.tab != nullptr) return;
+    const size_t sz[18] = {sizeof(Args) * kTabs * kTabL, sizeof(Ctl) * NP * kTabL, 64, 8 * 256 * 4, 64, 256, 8 * 2048 * 4, 8 * 2048 * 4, 129 * 16, 64 * 16 * 36, 8 * 16 * 36, 65 * 8,
+                           ((size_t) 8 * kProg2MaxBlocks + 512) * 4, (size_t) 128 * 8 * PST * 32 * 4, 128 * PST * 4, 128 * PST * 4, 8 * SELS * 4, 128}; size_t tot = 0; for (size_t s : sz) tot += (s + 255) & ~(size_t) 255;
+    char* p = nullptr; if (cudaMalloc((void**) &p, tot) != cudaSuccess || cudaMemset(p, 0, tot) != cudaSuccess) return;
+    char* q[18]; for (int i = 0; i < 18; ++i) { q[i] = p; p += (sz[i] + 255) & ~(size_t) 255; }
+    uint32_t inv[32]; for (int i = 0; i < 32; ++i) inv[i] = (uint32_t) std::llround(4294967296.0 * std::pow(1e7, -i / 32.0) / 6.283185307179586);
+    if (cudaMemcpy(q[17], inv, 128, cudaMemcpyHostToDevice) != cudaSuccess) return;
+    constexpr size_t GL = 48, LGB = GL * 32 * LC * 256 * 4; char* lb = nullptr; if (cudaMalloc((void**) &lb, 30 * (LGB / GL) + GL * 32 * LC * 4 + 256) != cudaSuccess || cudaMemset(lb, 0, 30 * (LGB / GL) + GL * 32 * LC * 4 + 256) != cudaSuccess) return;
+    w.lgp = (int*) lb; w.lgc = (float*) (lb + 256); w.lg = (float*) (lb + 256 + GL * 32 * LC * 4); { const int stale = STALE; if (cudaMemcpy(w.lgp, &stale, 4, cudaMemcpyHostToDevice) != cudaSuccess) return; }
+    { const size_t R = prog2_rows8(40); char* g = nullptr; if (cudaMalloc((void**) &g, ((size_t) 30 << 20) + R * 2052) != cudaSuccess) return; w.sh = (_Float16*) g; w.w8 = (int8_t*) (g + ((size_t) 30 << 20)); w.s8 = (float*) (w.w8 + R * 2048); }
+    w.scores = (float*) q[12]; w.part = (float*) q[13]; w.pm = (float*) q[14]; w.pl = (float*) q[15]; w.sel = (uint32_t*) q[16]; w.inv = (uint32_t*) q[17];
+    w.ctl = (Ctl*) q[1]; w.err = (uint32_t*) q[2]; w.logits = (float*) q[3]; w.sg = (float*) q[4]; w.w = (float*) q[5]; w.acc = (float*) q[6]; w.hs = (float*) q[7]; w.rec = (uint4*) q[8]; w.hq = (side::Q81*) q[9]; w.hqs = (side::Q81*) q[10]; w.hl = (uint2*) q[11]; w.tab = (Args*) q[0];
+    if (prog2_look() > 0 && (cudaMalloc((void**) &w.seg, 1024 * sizeof(Seg)) != cudaSuccess || cudaMemset(w.seg, 0, 1024 * sizeof(Seg)) != cudaSuccess)) w.seg = nullptr;
+    std::fprintf(stderr, "strata side: GPU %d: whole layers run as resident programs (STRATA_SIDE & 128, single-card Q8_0+mixed-MoE)\n", d);
+}
+void rdna_prog2_formats(int* f) { f[0] = LP_FQ; f[1] = LP_FO; f[2] = LP_FP; f[3] = LP_FD; f[4] = LP_FH; }
+int rdna_prog2_begin(void* stream) {
+    int d = 0; cudaGetDevice(&d); Prog2Ws& w = g_prog2[d]; if (w.tab == nullptr || w.used >= kTabs) { std::fprintf(stderr, "strata side: no layer table left for a whole-layer program (%d used)\n", w.used); return -1; }
+    const int t = w.used++; w.host[t].assign(kTabL, side::lp2::Args{}); w.dirty[t] = true; if (stream) side::lp2::reset(w.ctl, kTabL, (cudaStream_t) stream); return t;
+}
+void rdna_prog2_layer(int tab, const LayerProg& p, const LayerFfn& f, const LayerQsa* q) {
+    int d = 0; cudaGetDevice(&d); const ProgWs& v = g_prog[d]; Prog2Ws& w = g_prog2[d]; side::lp2::Args& a = w.host[tab][(size_t) p.layer];
+    for (int h = 0; h < 2; ++h) { a.hc[h].norm = p.hc[h].norm; a.hc[h].down = p.hc[h].down; a.hc[h].sd = p.hc[h].sd; a.hc[h].up = p.hc[h].up; a.hc[h].su = p.hc[h].su; a.hc[h].inj = p.hc[h].inj; }
+    a.R = p.R; a.bo = p.bo; a.inj[0] = p.inj0; a.inj[1] = p.inj1; a.mixed = p.mixed; a.tap = p.tap; a.tap_stride = p.tap_stride; a.xq[0] = (side::Q81*) p.xq_mixer; a.xq[1] = (side::Q81*) p.xq_ffn;
+    a.wqkv = (const uint8_t*) p.wqkv; a.wz = (const uint8_t*) p.wz; a.wout = (const uint8_t*) p.wout; a.qkv = p.qkv; a.z = p.z; a.hist = p.hist; a.wconv = p.wconv; a.h = p.h; a.wa = p.wa; a.wb = p.wb; a.dt = p.dt; a.ssa = p.ssa; a.gate = p.gate; a.beta = p.beta; a.state = p.state; a.gamma = p.gamma;
+    a.yq = v.yq; a.xn = v.xn; a.xnq = v.xnq; a.xnd = v.xnd; a.lo = v.lo; a.eps = p.eps; a.apply0 = f.apply0; a.ring = f.ring;
+    a.wrt = f.router; a.wsg = f.sh_gate; a.w8 = w.w8 + prog2_rows8(p.layer) * 2048; a.s8 = w.s8 + prog2_rows8(p.layer); a.shg = (const uint8_t*) f.shg; a.shu = (const uint8_t*) f.shu; a.shd = (const uint8_t*) f.shd; a.logits = w.logits; a.sg = w.sg; a.w = w.w; a.rec = w.rec; a.hq = w.hq; a.hqs = w.hqs; a.acc = w.acc; a.hs = w.hs; a.hl = w.hl;
+    a.res = f.res; a.base = (const uint8_t*) f.base; a.slot_off = f.slot_off; a.blob = f.blob; a.up_off = f.up_off; a.down_off = f.down_off; a.hx = f.hx; a.hxq = (side::Q81*) f.hxq; a.hids = f.hids; a.hw = f.hw; a.seq = f.seq; a.fpeer = f.fpeer; a.fcpu = f.fcpu; a.herr = f.herr; a.ymiss = f.ymiss; a.ram = f.ram; a.rstride = f.ram_stride; a.loc = f.loc; a.hlog = f.hlog; a.fsl = f.fsl; a.rtl = f.rtl;
+    a.gu_type = (uint32_t) f.gu_type; a.d_type = (uint32_t) f.d_type;
+    a.qsa = q != nullptr; if (q == nullptr) { const size_t g = (size_t) (p.layer - (p.layer + 1) / 4); a.lgp = w.lgp; a.sh = w.sh + (g << 19); a.lg = w.lg + g * 32 * side::lp2::LC * 256; a.lgc = w.lgc + g * 32 * side::lp2::LC; return; }
+    side::lp2::Qsa& o = a.q; o.wq = (const uint8_t*) q->wq; o.wk = (const uint8_t*) q->wk; o.wv = (const uint8_t*) q->wv; o.scores = w.scores; o.sel = w.sel; o.part = w.part; o.pm = w.pm; o.pl = w.pl; o.inv = w.inv;
+#define LQ(x) o.x = q->x;
+    LQ(wik) LQ(wiq) LQ(gq) LQ(gk) LQ(giq) LQ(gik) LQ(qfull) LQ(kcur) LQ(vcur) LQ(iraw) LQ(qidx) LQ(qcur) LQ(tail) LQ(dead) LQ(pooled) LQ(snap) LQ(bpos) LQ(kq) LQ(vq) LQ(ks) LQ(vs) LQ(table) LQ(hkq) LQ(hvq) LQ(hks) LQ(hvs)
+    LQ(sblock) LQ(sstamp) LQ(sref) LQ(mctl) LQ(mblock) LQ(mslot) LQ(mtab) LQ(n_slots) LQ(max_blocks) LQ(max_cells)
+#undef LQ
+}
+unsigned rdna_prog2_error() {
+    int d = 0; unsigned e[6] = {}; if (!side::on(128) || cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64 || !g_prog2[d].err) return 0;
+    cudaMemcpy(e, g_prog2[d].err, sizeof e, cudaMemcpyDeviceToHost);
+    if (e[0]) cudaMemset(g_prog2[d].err, 0, 4); return e[0];
+}
+void rdna_prog2_run(int tab, int T, int s0, int s1, bool commit, const int32_t* step, void* stream) {
+    int d = 0; cudaGetDevice(&d); const Prog2Ws& w = g_prog2[d]; side::lp2::Run r{}; r.tab = w.tab + (size_t) tab * kTabL; r.ctl = w.ctl; r.err = w.err; r.step = step; r.s0 = s0; r.s1 = s1; r.commit = commit; r.prof = w.prof; r.seg = w.seg; r.pfw = prog2_pfw(); r.look = (uint32_t) ((size_t) prog2_look() * 256 / (side::lp2::NG * r.pfw));
+    static const uint32_t near_ = [] { const char* e = std::getenv("STRATA_PF_NEAR"); return e ? (uint32_t) std::atoi(e) : 0u; }(), mask = [] { const char* e = std::getenv("STRATA_PF_MASK"); return e ? (uint32_t) std::strtoul(e, nullptr, 0) : ~0u; }(); r.near = near_; r.pfm = mask; r.crew = 0u; static const uint32_t deep_ = [] { const char* e = std::getenv("STRATA_PF_DEEP"); return e ? (uint32_t) std::atoi(e) : 0u; }(); r.deep = deep_;
+    r.T = T; r.any = nullptr; side::lp2::launch(r, (cudaStream_t) stream);
+}
+struct TailArgs { const float* raw; long long stride; const int32_t* keep; const float* snap[16]; float* tail[16]; };
+__global__ void tail_commit_kernel(TailArgs a) { const int s = blockIdx.x, l = blockIdx.y, d = threadIdx.x, n = a.keep[0], p0 = a.keep[2], pe = p0 + n, c = (pe & ~3) + s; if (n < 1 || c >= pe) return; a.tail[l][s * 128 + d] = c >= p0 ? (float) (_Float16) a.raw[l * a.stride + (c - p0) * 128 + d] : a.snap[l][s * 128 + d]; }
+void rdna_tail_commit(const float* raw, long long stride, const int32_t* keep, const float* const* snap, float* const* tail, int n, void* stream) {
+    TailArgs a{}; a.raw = raw; a.stride = stride; a.keep = keep; for (int i = 0; i < n; ++i) { a.snap[i] = snap[i]; a.tail[i] = tail[i]; } tail_commit_kernel<<<dim3(3, n), 128, 0, (cudaStream_t) stream>>>(a);
+}
+void rdna_prog2_keep(const int32_t* keep, void* stream) { int d = 0; cudaGetDevice(&d); side::lp2::log_keep(g_prog2[d].lgp, keep, (cudaStream_t) stream); }
+void rdna_prog2_fold(void* stream) { int d = 0; cudaGetDevice(&d); const Prog2Ws& w = g_prog2[d]; if (w.tab != nullptr && w.used > 0) side::lp2::fold_all(w.tab, 40, w.lgp, (cudaStream_t) stream); }
+static void prog2_segs(Prog2Ws& w, std::vector<side::lp2::Args>& h) {
+    using namespace side::lp2; std::vector<Seg> v; uint32_t at = 0; const uint32_t S = NG * prog2_pfw(); auto add = [&](const void* p, size_t n) { if (p) { v.push_back({(unsigned long long) p, at, (uint32_t) n}); at += (uint32_t) ((n + 4095) / 4096); } };
+    for (int l = 0; l < 40; ++l) { Args& a = h[(size_t) l]; if (!a.hc[0].down) return; a.sg0 = (int) v.size(); uint32_t* q = a.pfs; constexpr size_t M2 = (size_t) 2 << 20, K256 = (size_t) 256 << 10, HB = M2, R8 = 8 * BB(LP_FO), RP = 8 * BB(LP_FP), R5 = 8 * BB(LP_FQ);
+        auto hc = [&](int k, int n, int dn, int up) { q[n] = at / S; add(a.hc[k].down, HB); add(a.hc[k].sd, K256); add(a.hc[k].inj, 65536); q[dn] = at / S; add(a.hc[k].up, HB); add(a.hc[k].su, K256); q[up] = at / S; };
+        hc(0, P_N0, P_D0, P_U0);
+        if (a.qsa) { q[P_QA] = (at + 128) / S; add(a.w8 + 257 * 2048, (size_t) 640 * 2048); add(a.q.wq, (size_t) 8192 * RP); add(a.q.wk, (size_t) 512 * RP); add(a.q.wv, (size_t) 512 * RP); q[P_QP] = q[P_QS] = q[P_QT] = q[P_QR] = q[P_AT] = q[P_MG] = at / S; }
+        else { q[P_QZ] = (at + 128) / S; add(a.wqkv, (size_t) 8192 * R5); add(a.wz, (size_t) 4096 * R5); add(a.sh, (size_t) 1 << 20); q[P_REC] = at / S; }
+        q[P_OUT] = (at + 170) / S; add(a.wout, (size_t) 2048 * 2 * R8);
+        hc(1, P_N1, P_D1, P_U1);
+        add(a.w8, (size_t) 512 << 10); q[P_RT] = q[P_BELL] = at / S; add(a.shg, (size_t) 512 * R8); add(a.shu, (size_t) 512 * R8); add(a.shd, (size_t) 2048 * 2 * BB(LP_FD)); q[P_GU] = q[P_WAIT] = q[P_DN] = q[P_CB] = at / S; }
+    v.push_back({0, at, 0}); for (int l = 0; l < 41; ++l) h[(size_t) l].pfe = v.size() <= 1024 ? at / S : 0;
+    if (!w.segs && v.size() <= 1024) { w.segs = true; cudaMemcpy(w.seg, v.data(), v.size() * sizeof(Seg), cudaMemcpyHostToDevice); std::fprintf(stderr, "strata side: waiting waves read up to %d MB ahead (%.0f MB of fixed weights a window, %zu tensors; STRATA_PF)\n", prog2_look(), at / 256.0, v.size() - 1); }
+}
+void rdna_prog2_sync() {
+    int d = 0; if (!side::on(128) || cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) return; Prog2Ws& w = g_prog2[d];
+    for (int t = 0; t < w.used; ++t) if (w.dirty[t]) { const unsigned long long was = w.i8;
+        for (int l = 0; l < 40; ++l) if (const side::lp2::Args& a = w.host[t][(size_t) l]; a.wrt && a.wsg && !((w.i8 >> l) & 1)) { int8_t* q = const_cast<int8_t*>(a.w8); float* s = const_cast<float*>(a.s8); w.i8 |= 1ull << l; side::lp2::to_i8<<<256, 256>>>(a.wrt, q, s); side::lp2::to_i8<<<1, 256>>>(a.wsg, q + 256 * 2048, s + 256); if (a.qsa) { side::lp2::to_i8<<<128, 256>>>(a.q.wik, q + 257 * 2048, s + 257); side::lp2::to_i8<<<512, 256>>>(a.q.wiq, q + 385 * 2048, s + 385); } }
+        if (w.i8 != was) cudaDeviceSynchronize();
+        if (prog2_look() > 0) prog2_segs(w, w.host[t]); cudaMemcpy(w.tab + (size_t) t * kTabL, w.host[t].data(), sizeof(side::lp2::Args) * kTabL, cudaMemcpyHostToDevice); w.dirty[t] = false; }
+}
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -605,6 +721,21 @@ unsigned df2_prog_error(void*) { return 0; }
 void df2_prog_reset(void*) {}
 void df2_prog_inject_error(void*, unsigned) {}
 void df2_prog(const Df2Prog&, int, int, void*) {}
+bool rdna_prog_ready() { return false; }
+void rdna_prog_init() {}
+void rdna_prog_reset(void*) {}
+void rdna_prog_launch(const LayerProg&, int, void*) {}
+unsigned rdna_prog_error() { return 0; }
+bool rdna_prog2_on() { return false; }
+int rdna_prog2_begin(void*) { return -1; }
+void rdna_prog2_layer(int, const LayerProg&, const LayerFfn&, const LayerQsa*) {}
+void rdna_prog2_run(int, int, int, int, bool, const int32_t*, void*) {}
+void rdna_prog2_keep(const int32_t*, void*) {}
+void rdna_tail_commit(const float*, long long, const int32_t*, const float* const*, float* const*, int, void*) {}
+void rdna_prog2_fold(void*) {}
+unsigned rdna_prog2_error() { return 0; }
+void rdna_prog2_formats(int* f) { for (int i = 0; i < 5; ++i) f[i] = 0; }
+void rdna_prog2_sync() {}
 
 #endif
 

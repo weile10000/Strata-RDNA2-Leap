@@ -8948,6 +8948,7 @@ int main(int argc, char** argv) {
         // Windows HIP under WDDM: enable pin-by-need by default on single-GPU discrete runs with a profile so ~10-15 GiB
         // of WDDM's ~RAM/2 pinned-memory quota is not wasted on experts that already reside in VRAM.
         const bool pn_wddm_hip_default = (pn_env == nullptr || pn_env[0] == '\0') && under_wddm() && spill_discrete_gpu() &&
+                                         !strata::core::Verifier::route_resident() &&
                                          !strata::qwen_defaults_026() && !profile.empty() && !multi_gpu && o.peer_device < 1 &&
                                          !std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
 #else
@@ -13669,6 +13670,19 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (strata::core::Verifier::route_resident()) {
+            std::vector<std::pair<const uint8_t*, long long>> ram;
+            bool whole = srcp != nullptr;
+            for (int64_t l = 0; l < g.n_layers && whole; ++l) {
+                const long long st = (long long) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                const uint8_t *a = srcp->device_alias(l, 0), *b = srcp->device_alias(l, g.n_expert - 1);
+                whole = a != nullptr && b == a + (g.n_expert - 1) * st;
+                ram.emplace_back(a, st);
+            }
+            if (!whole) { std::fprintf(stderr, "strata serve: STRATA_RR=2 needs every expert in one pinned arena\n"); return 1; }
+            std::fprintf(stderr, "strata serve: single-card STRATA_RR=2 active: GPU reads missed experts directly from pinned RAM (no CPU in decode window)\n");
+            ver.set_ram_experts(std::move(ram));
+        }
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -24706,6 +24720,19 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (strata::core::Verifier::route_resident()) {
+            std::vector<std::pair<const uint8_t*, long long>> ram;
+            bool whole = srcp != nullptr;
+            for (int64_t l = 0; l < g.n_layers && whole; ++l) {
+                const long long st = (long long) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                const uint8_t *a = srcp->device_alias(l, 0), *b = srcp->device_alias(l, g.n_expert - 1);
+                whole = a != nullptr && b == a + (g.n_expert - 1) * st;
+                ram.emplace_back(a, st);
+            }
+            if (!whole) { std::fprintf(stderr, "strata generate: STRATA_RR=2 needs every expert in one pinned arena\n"); return 1; }
+            std::fprintf(stderr, "strata generate: single-card STRATA_RR=2 active: GPU reads missed experts directly from pinned RAM (no CPU in decode window)\n");
+            ver.set_ram_experts(std::move(ram));
+        }
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
