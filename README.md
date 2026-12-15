@@ -25,6 +25,39 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+---
+
+## RX 6800 XT (16 GB, `gfx1030`) Single-Card RDNA2 Leap Highlights
+
+This fork ports and extends the **RDNA2 Leap** resident-program stack to run **Qwen4-35B-A3B** (Q8_0 dense + 18.8 GiB mixed-quant MoE experts streamed from pinned RAM + DFlash2 Q4_0 drafter) on a **single 16 GB AMD RX 6800 XT (Windows HIP)** with **zero accuracy degradation** and full **1.3 s WDDM watchdog** safety.
+
+### Key Additions
+- **Single-card 4-Band `STRATA_RT=1` + `STRATA_RR=2`** (CLI & `--serve`): GPU-direct pinned-RAM expert reads + 4-band variable-size LRU read-through cache (up to 216 free slots/window, Q6_K tail-safe, `--serve` prompt borrow/refill sync & `STRATA_RT_CHECK=1` audit).
+- **`STRATA_H2=1` Search Output Head (Q8_0 / Q6_K)**: 2-bit coarse scan + exact Q8_0 refine (`STRATA_H2_CHECK=1`: **0/381 top-1 diffs, 0.0000 max logit error**), multi-token shared-row `h2_exact_q8_0` (4–8× less bandwidth on the 2,048 always-scored rows), **`h2_alias()`** zero-copy 2-bit plane sharing for full-vocab native DFlash2 (**+0.5 MiB** VRAM, cutting DFlash2 from **2.12 → 1.24 ms/round**), and `rdna_prog2_tail` Infinity Cache prefetch.
+- **`STRATA_DQ=1` & `STRATA_RG=15`**: Second DFlash2 resident program with WDDM 1.3 s watchdog recovery + RDNA2 broadcast int8 prefill GEMM/HC/experts/QSA attention (with L32–39 Q6_K guard).
+
+### Verified Benchmarks (Single RX 6800 XT 16 GB, Windows HIP, `--kv int8`)
+
+| Workload | Mode | DFlash2 | Throughput | Notes |
+|---|---|---:|---:|---|
+| Long Code (`--spec 6`, 320 tok) | CLI | 1.241 ms/round | **216.38 tok/s** | 75.6% accept, 3.67 tok/round |
+| Multi-turn Agent (`1,454`-tok prompt) | `--serve` HTTP | — | **213.4 tok/s** | 2,958-slot borrow/refill, `0 BAD` |
+| Chinese (`--spec 6`, 320 tok) | CLI | 1.248 ms/round | **171.72 tok/s** | 62.4% accept |
+| Protocol C (`T=1,2,3,4`, 320 tok) | CLI | 1.236 ms/round | **176.98 tok/s** | **T1 9.97 ms**, follow 16/320 |
+| 4,096-token Prefill (`STRATA_RG=15`) | CLI | — | **2,554.2 tok/s** | +18.3% vs `RG=0` (TTFT -236 ms) |
+
+### Recommended Flags (Single-Card RX 6800 XT)
+```bash
+STRATA_SIDE=229 STRATA_RR=2 STRATA_RT=1 STRATA_DQ=1 STRATA_H2=1 STRATA_RG=15 \
+STRATA_HC_REQ8=1 STRATA_PF=24 STRATA_PF_WAVES=2 STRATA_PF_DF=24 \
+STRATA_DENSE_I8=1 STRATA_DENSE_I8_UPMIX=1 STRATA_DF2_HEAD=native STRATA_DF2_ALLOW_HIP=1 \
+strata --spec 6 --kv int8 --adapt-swaps 0 --draft dflash2 --draft-tap block-input ...
+```
+
+Full build, troubleshooting, and verification log: [docs/RDNA2_LEAP_RX6800XT_REPORT.md](docs/RDNA2_LEAP_RX6800XT_REPORT.md).
+
+---
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.
