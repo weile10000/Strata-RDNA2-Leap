@@ -605,14 +605,35 @@ void h2_destroy(H2Head* h) {
     delete h;
 }
 
+int h2_scan_wg() {
+    static const int wg = [] {
+        int dev = 0, mp = 20, cu = 40;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.multiProcessorCount > 0) {
+                mp = prop.multiProcessorCount;
+                // On RDNA2 (gfx10xx, major == 10), HIP reports WGP count in multiProcessorCount (2 CUs per WGP).
+                cu = (prop.major == 10) ? mp * 2 : mp;
+            }
+        }
+        const char* e = std::getenv("STRATA_H2_SCAN_WG");
+        int n = (e && e[0]) ? std::atoi(e) : cu;
+        if (n < 1) n = 1;
+        if (n > 256) n = 256;
+        std::fprintf(stderr, "strata h2: scan grid %d WG (device %d WGP / %d CU)\n", n, mp, cu);
+        return n;
+    }();
+    return wg;
+}
+
 void h2_run(H2Head* h, const float* mixed, const void* xq, int T, H2Shared* m, int32_t* out, uint32_t* nf, int nfb, void* stream, const int32_t* any) {
     const cudaStream_t s = (cudaStream_t) stream;
-    const int TT = T <= 4 ? 4 : 8, R = 32 / TT, nb = NS / R, np = (h->n_out + RC - 1) / RC, G = 640;
+    const int TT = T <= 4 ? 4 : 8, R = 32 / TT, nb = NS / R, np = (h->n_out + RC - 1) / RC, G = 640, swg = h2_scan_wg();
     if (any) {
         h2_prep<<<8, 256, 0, s>>>(mixed, h->csd, h->work, 8, nf, nfb, any);
         h2_sample_any<<<NS / 4, 32, 0, s>>>(h->plane, h->rs, h->work, h->n_out, any);
         h2_thr<<<8, 256, 0, s>>>(h->work, 8, KTH, any);
-        h2_scan_any<<<40, 256, 0, s>>>(h->plane, h->rs, h->work, np, any);
+        h2_scan_any<<<swg, 256, 0, s>>>(h->plane, h->rs, h->work, np, any);
         if (h->type == 8) h2_exact_q8_0<<<G, 32, 0, s>>>(h->w, static_cast<const Q81*>(xq), h->work, 8, G, (u32) h->n_out, any);
         else h2_exact<<<G, 32, 0, s>>>(h->w, static_cast<const Q81*>(xq), h->work, 8, G, (u32) h->n_out, any);
         h2_pick<<<8, 256, 0, s>>>(h->work, m, h->n_out, out, any);
@@ -623,7 +644,7 @@ void h2_run(H2Head* h, const float* mixed, const void* xq, int T, H2Shared* m, i
     if (TT == 4) h2_sample<4><<<nb, 32, 0, s>>>(h->plane, h->rs, h->work, h->n_out / nb); else h2_sample<8><<<nb, 32, 0, s>>>(h->plane, h->rs, h->work, h->n_out / nb);
     h2_check("h2_sample");
     h2_thr<<<TT, 256, 0, s>>>(h->work, T, KTH, nullptr); h2_check("h2_thr");
-    if (TT == 4) h2_scan<4><<<40, 256, 0, s>>>(h->plane, h->rs, h->work, np); else h2_scan<8><<<40, 256, 0, s>>>(h->plane, h->rs, h->work, np);
+    if (TT == 4) h2_scan<4><<<swg, 256, 0, s>>>(h->plane, h->rs, h->work, np); else h2_scan<8><<<swg, 256, 0, s>>>(h->plane, h->rs, h->work, np);
     h2_check("h2_scan");
     if (h->type == 8) h2_exact_q8_0<<<G, 32, 0, s>>>(h->w, static_cast<const Q81*>(xq), h->work, T, G, (u32) h->n_out, nullptr);
     else h2_exact<<<G, 32, 0, s>>>(h->w, static_cast<const Q81*>(xq), h->work, T, G, (u32) h->n_out, nullptr);
@@ -631,14 +652,14 @@ void h2_run(H2Head* h, const float* mixed, const void* xq, int T, H2Shared* m, i
     h2_pick<<<T, 256, 0, s>>>(h->work, m, h->n_out, out, nullptr); h2_check("h2_pick");
 }
 void h2_top16(H2Head* h, const float* x, const void* xq, int rows, const int32_t* ids, float* val, int32_t* tok, void* stream) {
-    const cudaStream_t s = (cudaStream_t) stream; const int nb = NS / 4, np = (h->n_out + RC - 1) / RC, G = 640;
+    const cudaStream_t s = (cudaStream_t) stream; const int nb = NS / 4, np = (h->n_out + RC - 1) / RC, G = 640, swg = h2_scan_wg();
     const int def_kth = h->n_out > 100000 ? 12 : 28;
     const char* ke = std::getenv("STRATA_DF2_H2_KTH");
     const int kth = ke ? std::max(4, std::min(200, std::atoi(ke))) : def_kth;
     h2_prep<<<8, 256, 0, s>>>(x, h->csd, h->work, rows, nullptr, 0, nullptr);
     h2_sample<8><<<nb, 32, 0, s>>>(h->plane, h->rs, h->work, h->n_out / nb);
     h2_thr<<<8, 256, 0, s>>>(h->work, rows, kth, nullptr);
-    h2_scan<8><<<40, 256, 0, s>>>(h->plane, h->rs, h->work, np);
+    h2_scan<8><<<swg, 256, 0, s>>>(h->plane, h->rs, h->work, np);
     if (h->type == 8) h2_exact_q8_0<<<G, 32, 0, s>>>(h->w, static_cast<const Q81*>(xq), h->work, rows, G, (u32) h->n_out, nullptr);
     else h2_exact<<<G, 32, 0, s>>>(h->w, static_cast<const Q81*>(xq), h->work, rows, G, (u32) h->n_out, nullptr);
     h2_list16<<<rows, 256, 0, s>>>(h->work, ids, val, tok); h2_check("h2_top16");
