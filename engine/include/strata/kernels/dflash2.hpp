@@ -93,6 +93,8 @@ constexpr int kDf2ProgCtxLast = 12, kDf2ProgLast = 83;
 bool df2_prog_on();
 void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, const void* head, size_t head_bytes, const float* g_in0);
 void df2_prog_free(void* state);
+bool df2_prog_two(const void* state);
+void df2_prog_fresh(void* state, const int32_t* pos, int n, void* stream);
 unsigned df2_prog_error(void* state);
 void df2_prog_reset(void* state);
 void df2_prog_inject_error(void* state, unsigned code);

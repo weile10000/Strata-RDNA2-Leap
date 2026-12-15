@@ -34,6 +34,7 @@
 #define LP_FH 0
 #include "rdna_prog2.cuh"
 #include "rdna_side_dfprog.cuh"   // STRATA_SIDE & 64: DFlash2 resident program
+#include "rdna_side_dq.cuh"       // STRATA_DQ=1: DFlash2 second resident program (half the time)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
 #endif
@@ -516,10 +517,24 @@ struct DfProgState {
     side::dp::Seg seg[64];
     uint32_t pfs[side::dp::P_COUNT + 1];
 };
+struct DqState { side::dq::LW lw[side::dq::NL]; side::dq::Ctl ctl[side::dq::NPH + 4]; uint32_t err[16]; side::dq::Seg seg[96]; side::dq::Pf pfs[side::dq::NPH + 1]; int32_t ns[16]; alignas(4096) long long mtag[2064]; alignas(4096) float ps[512]; float pc[512], fu[512], xd[512], yd[512], md[1536], cd[2560]; alignas(4096) int8_t c8[8 * side::dq::TN]; alignas(4096) int8_t x8[8 * side::dq::N]; int8_t y8[8 * side::dq::N], m8[8 * side::dq::I]; alignas(4096) int8_t q8[8 * side::dq::N]; alignas(4096) float4 qf[128]; alignas(4096) float2 pm[side::dq::NCH * 128]; alignas(4096) uint32_t po[side::dq::NCH * 128 * 64]; };
+struct DfHost { DfProgState* d; DqState* q; side::dq::Run r; };
+constexpr size_t kDqK8 = (2 * side::dq::KEYS * 128 + 4096) & ~4095, kDqKf = (2 * side::dq::KEYS * 16 + 4096) & ~4095, kDqV16 = (side::dq::KEYS * 512 + 4096) & ~4095;
+DqState* dq_alloc(const Df2ProgLayer* w, const void* fc, const float* g_in0, side::dq::Run& r) {
+    using namespace side::dq; const size_t own = (sizeof(DqState) + 4095) & ~(size_t) 4095, all = own + NL * (kDqK8 + kDqKf + kDqV16); DqState* d = nullptr; if (cudaMalloc((void**) &d, all) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; } char* c = (char*) d + own;
+    DqState* h = new DqState{}; for (int l = 0; l < NL; ++l) { const Df2ProgLayer& s = w[l]; LW& t = h->lw[l]; auto u8 = [](const void* p) { return (const uint8_t*) p; };
+        t.kp[0] = u8(s.akp); t.kp[1] = u8(s.mkp); t.q = u8(s.q); t.k = u8(s.k); t.v = u8(s.v); t.o = u8(s.o); t.gate = u8(s.gate); t.up = u8(s.up); t.down = u8(s.down); t.base[0] = s.base_a; t.base[1] = s.base_m; t.g_in = l ? w[l - 1].g_next : g_in0; t.g_post = s.g_post; t.g_next = s.g_next; t.gq = s.gq; t.gk = s.gk; t.kring = s.kring; t.vring = s.vring;
+        t.k8 = (int8_t*) c; c += kDqK8; t.kf = (float4*) c; c += kDqKf; t.v16 = (uint32_t*) c; c += kDqV16; }
+    r = Run{}; r.pfe = segments(h->lw, (const uint8_t*) fc, h->seg, h->pfs); for (int i = 0; i < 16; ++i) h->ns[i] = i;
+    const bool ok = cudaMemset(d, 0, all) == cudaSuccess && cudaMemcpy(d, h, offsetof(DqState, mtag), cudaMemcpyHostToDevice) == cudaSuccess && cudaMemset((char*) d + offsetof(DqState, mtag), 0xff, sizeof(h->mtag)) == cudaSuccess; delete h; if (!ok) { cudaFree(d); return nullptr; }
+    r.lw = d->lw; r.ctl = d->ctl; r.err = d->err; r.bad = d->err + 4; r.mtag = d->mtag; r.ps = d->ps; r.pc = d->pc; r.fu = d->fu; r.xd = d->xd; r.yd = d->yd; r.md = d->md; r.cd = d->cd; r.c8 = d->c8; r.x8 = d->x8; r.y8 = d->y8; r.m8 = d->m8; r.q8 = d->q8; r.qf = d->qf; r.pm = d->pm; r.po = d->po; r.seg = d->seg; r.pfs = d->pfs; r.nl = NL; r.fc = (const uint8_t*) fc; r.fn = w[NL - 1].xn_next;
+    const char* e = std::getenv("STRATA_DQ_LOOK"); const int mb = e ? std::atoi(e) : 48; r.look = (uint32_t) mb * 256u / (NG * PFW); if (mb <= 0) r.seg = nullptr;
+    std::fprintf(stderr, "strata side: ... and its second program (STRATA_DQ; %.1f MB of its own, weights read up to %d MB ahead)\n", all / 1048576.0, mb); return d;
+}
 }  // namespace
 
 bool df2_prog_on() { return side::on(64); }
-void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, const void* head, size_t head_bytes, const float*) {
+void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, const void* head, size_t head_bytes, const float* g_in0) {
     static_assert(sizeof(Df2ProgLayer) == sizeof(side::dp::LW));
     if (n_layers != side::dp::NL) return nullptr;
     DfProgState* d = nullptr;
@@ -558,26 +573,35 @@ void* df2_prog_alloc(const Df2ProgLayer* layers, int n_layers, const void* fc, c
         delete h;
     }
     std::fprintf(stderr, "strata side: DFlash2 drafter round runs as one resident program (STRATA_SIDE & 64, WDDM 1.3s watchdog)\n");
-    return d;
+    DfHost* s = new DfHost{d, nullptr, {}};
+    static const bool dq = [] { const char* e = std::getenv("STRATA_DQ"); return e && e[0] == '1'; }();
+    if (dq) s->q = dq_alloc(layers, fc, g_in0, s->r);
+    return s;
 }
-void df2_prog_free(void* state) { if (state) cudaFree(state); }
+void df2_prog_free(void* state) { if (DfHost* s = (DfHost*) state) { cudaFree(s->d); if (s->q) cudaFree(s->q); delete s; } }
+bool df2_prog_two(const void* state) { return state && ((const DfHost*) state)->q; }
+void df2_prog_fresh(void* state, const int32_t* pos, int n, void* stream) { if (DfHost* s = (DfHost*) state; s && s->q) side::dq::dq_fresh_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(s->r.mtag, pos, n); }
 unsigned df2_prog_error(void* state) {
     unsigned e = 0;
-    if (state) cudaMemcpy(&e, ((DfProgState*) state)->err, 4, cudaMemcpyDeviceToHost);
+    if (DfHost* s = (DfHost*) state) {
+        cudaMemcpy(&e, s->d->err, 4, cudaMemcpyDeviceToHost);
+        if (s->q) { uint32_t q[8] = {}; cudaMemcpy(q, s->q->err, 32, cudaMemcpyDeviceToHost); if (!e) e = q[0]; }
+    }
     return e;
 }
 void df2_prog_reset(void* state) {
-    if (!state) return;
-    DfProgState* d = (DfProgState*) state;
-    cudaMemset(d->err, 0, sizeof(d->err));
-    cudaMemset(d->ctl, 0, sizeof(d->ctl));
+    if (DfHost* s = (DfHost*) state) {
+        cudaMemset(s->d->err, 0, sizeof(s->d->err));
+        cudaMemset(s->d->ctl, 0, sizeof(s->d->ctl));
+        if (s->q) { cudaMemset(s->q->err, 0, sizeof(s->q->err)); cudaMemset(s->q->ctl, 0, sizeof(s->q->ctl)); }
+    }
 }
 void df2_prog_inject_error(void* state, unsigned code) {   // test hook (STRATA_DF2_WATCHDOG_INJECT)
-    if (!state) return;
-    cudaMemcpy(((DfProgState*) state)->err, &code, 4, cudaMemcpyHostToDevice);
+    if (DfHost* s = (DfHost*) state) cudaMemcpy(s->d->err, &code, 4, cudaMemcpyHostToDevice);
 }
 void df2_prog(const Df2Prog& p, int first, int last, void* stream) {
-    char* d = (char*) p.state;
+    DfHost* hs = (DfHost*) p.state; char* d = (char*) hs->d;
+    const bool whole = hs->q && first == 0 && last == kDf2ProgLast && p.ring_slots == side::dq::SLOT && p.window <= 2048;
     side::dp::Args a{};
     a.lw = (const side::dp::LW*) (d + offsetof(DfProgState, lw));
     a.ctl = (side::dp::Ctl*) (d + offsetof(DfProgState, ctl));
@@ -593,8 +617,13 @@ void df2_prog(const Df2Prog& p, int first, int last, void* stream) {
     a.ahead = ahead;
     static const int look = [] { const char* e = std::getenv("STRATA_DF2_ATTN_MODE"); return e && e[0] == 'n' ? 8 : 0; }();
     a.look = look;
+    if (whole) {
+        side::dq::Run r = hs->r; r.taps = p.taps; r.np = p.np ? p.np : hs->q->ns + p.n; r.f8 = p.xqc; r.fd = p.xdc; r.g_hidden = p.g_hidden; r.pos_ctx = p.pos_ctx; r.anchor_pos = p.anchor_pos; r.epoch = p.epoch; r.rt_ctx = p.rt_ctx; r.rt_blk = p.rt_blk; r.tag = (long long*) p.tag; r.h = p.h; r.eps = p.eps; r.window = p.window; r.look_blk = look; r.seen = p.seen;
+        side::dq::launch(r, (cudaStream_t) stream); a.only = r.bad;
+    }
     side::dp::reset(a.ctl, first, last, (cudaStream_t) stream);
     side::dp::launch(a, (cudaStream_t) stream);
+    if (hs->q && !whole && first == 0) df2_prog_fresh(hs, p.pos_ctx, p.n, stream);
 }
 
 // STRATA_SIDE & 32: the resident GDN layer program
@@ -717,6 +746,8 @@ bool rdna_side_on_bit(int) { return false; }
 bool df2_prog_on() { return false; }
 void* df2_prog_alloc(const Df2ProgLayer*, int, const void*, const void*, size_t, const float*) { return nullptr; }
 void df2_prog_free(void*) {}
+bool df2_prog_two(const void*) { return false; }
+void df2_prog_fresh(void*, const int32_t*, int, void*) {}
 unsigned df2_prog_error(void*) { return 0; }
 void df2_prog_reset(void*) {}
 void df2_prog_inject_error(void*, unsigned) {}
