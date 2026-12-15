@@ -24737,6 +24737,98 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        // STRATA_RT=1: single-card LRU read-through with 3 size bands matching SC117 variable-size cache slots
+        struct {
+            bool on = false;
+            uint32_t clock = 10241;
+            std::vector<uint32_t> used;
+            std::vector<int32_t> who;
+            std::vector<uint8_t> sband;
+            std::vector<std::pair<uint32_t, int32_t>> old[3];
+            int64_t in = 0, full = 0;
+        } rt;
+        auto rt_empty = [&](int b, int n) {
+            uint32_t* f = ver.rt_free(b);
+            int32_t* rres = ver.rt_res();
+            while (n > 0 && f[0] < 63) {
+                if (rt.old[b].empty()) {
+                    for (size_t s = 0; s < rt.who.size(); ++s)
+                        if (rt.who[s] >= 0 && rt.sband[s] == (uint8_t) b) rt.old[b].emplace_back(rt.used[s], (int32_t) s);
+                    if (rt.old[b].empty()) return;
+                    const size_t k = std::min<size_t>(256, rt.old[b].size());
+                    std::partial_sort(rt.old[b].begin(), rt.old[b].begin() + (std::ptrdiff_t) k, rt.old[b].end());
+                    rt.old[b].resize(k);
+                    std::reverse(rt.old[b].begin(), rt.old[b].end());
+                }
+                const auto [u, s] = rt.old[b].back();
+                rt.old[b].pop_back();
+                if (rt.who[(size_t) s] < 0 || rt.used[(size_t) s] != u) continue;
+                const int32_t prev = rt.who[(size_t) s];
+                host_res[(size_t) prev] = strata::core::kNotResident;
+                rres[(size_t) prev] = strata::core::kNotResident;
+                rt.who[(size_t) s] = -1;
+                f[1 + f[0]++] = (uint32_t) s;
+                --n;
+            }
+        };
+        auto rt_note = [&](int T_win) {
+            if (!rt.on) return;
+            ++rt.clock;
+            const int32_t* plog = ver.rt_pick_log();
+            int32_t* rres = ver.rt_res();
+            if (plog != nullptr) {
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int i = 0; i < 8 * T_win; ++i) {
+                        const int32_t e = plog[l * 64 + i] & 255;
+                        const int32_t s = host_res[(size_t) (l * g.n_expert + e)];
+                        if (s >= 0) rt.used[(size_t) s] = rt.clock;
+                    }
+            }
+            for (int b = 0; b < 3; ++b) {
+                uint32_t *f = ver.rt_free(b), *in = ver.rt_log(b);
+                uint32_t k = 0;
+                for (; k < f[0] && k < 63 && (in[k] >> 31) != 0; ++k) {
+                    const size_t i = (size_t) ((in[k] >> 8) & 0x7fff) * (size_t) g.n_expert + (in[k] & 255);
+                    const uint32_t s = f[1 + k];
+                    in[k] = 0;
+                    host_res[i] = (int32_t) s;
+                    rres[i] = (int32_t) s;
+                    rt.who[s] = (int32_t) i;
+                    rt.used[s] = rt.clock;
+                }
+                if (k != 0) {
+                    rt.in += k;
+                    rt.full += (k == f[0]);
+                    f[0] -= k;
+                    std::memmove(f + 1, f + 1 + k, f[0] * 4);
+                    rt_empty(b, (int) k);
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        };
+        if (strata::core::Verifier::read_through() && ver.rt_res() != nullptr && !host_res.empty()) {
+            rt.on = true;
+            std::memcpy(ver.rt_res(), host_res.data(), host_res.size() * sizeof(int32_t));
+            rt.used.assign((size_t) xcache.slots(), 0);
+            rt.who.assign((size_t) xcache.slots(), -1);
+            rt.sband.assign((size_t) xcache.slots(), 0);
+            for (int64_t s = 0; s < xcache.slots(); ++s)
+                rt.sband[(size_t) s] = (uint8_t) strata::core::Verifier::rt_band_of((long long) xcache.slot_room((int32_t) s));
+            for (size_t i = 0; i < host_res.size(); ++i)
+                if (host_res[i] >= 0) rt.who[(size_t) host_res[i]] = (int32_t) i;
+            for (size_t r = 0; r < profile.size() && r < 10240; ++r) {
+                const int32_t s = host_res[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second];
+                if (s >= 0) rt.used[(size_t) s] = (uint32_t) (10240 - r);
+            }
+            const char* e = std::getenv("STRATA_RT_FREE");
+            const int nf = e != nullptr ? std::max(1, std::min(63, std::atoi(e))) : 0;
+            rt_empty(0, nf > 0 ? nf : 32);
+            rt_empty(1, nf > 0 ? nf : 60);
+            rt_empty(2, nf > 0 ? nf : 32);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            std::fprintf(stderr, "strata rt: single-card LRU read-through active (free slots by band: %u/%u/%u of %lld slots; STRATA_RT=1)\n",
+                         ver.rt_free(0)[0], ver.rt_free(1)[0], ver.rt_free(2)[0], (long long) xcache.slots());
+        }
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
@@ -25392,6 +25484,7 @@ int main(int argc, char** argv) {
                              drive.d.fail ? drive.d.fail : "(no message)");
                 return 1;
             }
+            if (rt.on) rt_note(T);
             if (hashes != nullptr) {   // FNV-1a over the window's final residual rows (a test path: a plain copy)
                 const size_t n_floats = (size_t) T * (size_t) (g.hc * g.n_embd);
                 hash_rows.resize(n_floats);
@@ -25564,6 +25657,9 @@ int main(int argc, char** argv) {
         if (rounds > 0 && !drive.d.usage.empty())
             std::printf("%-24s %lld experts swapped into the VRAM tier (every %d rounds, %.3f ms/round)\n", "adaptive tier",
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
+        if (rounds > 0 && rt.on)
+            std::printf("%-24s %lld experts cached from RAM (%lld band-full windows, %.2f/round)\n", "read-through",
+                        (long long) rt.in, (long long) rt.full, (double) rt.in / rounds);
         if (rounds > 0 && drive.d.fetch_admit > 0)
             std::printf("%-24s %lld experts admitted from the PCIe share (%.2f a round)\n", "fetch admission",
                         (long long) drive.d.fetch_admitted, (double) drive.d.fetch_admitted / (double) rounds);

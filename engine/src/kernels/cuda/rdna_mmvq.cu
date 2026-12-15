@@ -657,7 +657,7 @@ void rdna_prog2_layer(int tab, const LayerProg& p, const LayerFfn& f, const Laye
     a.yq = v.yq; a.xn = v.xn; a.xnq = v.xnq; a.xnd = v.xnd; a.lo = v.lo; a.eps = p.eps; a.apply0 = f.apply0; a.ring = f.ring;
     a.wrt = f.router; a.wsg = f.sh_gate; a.w8 = w.w8 + prog2_rows8(p.layer) * 2048; a.s8 = w.s8 + prog2_rows8(p.layer); a.shg = (const uint8_t*) f.shg; a.shu = (const uint8_t*) f.shu; a.shd = (const uint8_t*) f.shd; a.logits = w.logits; a.sg = w.sg; a.w = w.w; a.rec = w.rec; a.hq = w.hq; a.hqs = w.hqs; a.acc = w.acc; a.hs = w.hs; a.hl = w.hl;
     a.res = f.res; a.base = (const uint8_t*) f.base; a.slot_off = f.slot_off; a.blob = f.blob; a.up_off = f.up_off; a.down_off = f.down_off; a.hx = f.hx; a.hxq = (side::Q81*) f.hxq; a.hids = f.hids; a.hw = f.hw; a.seq = f.seq; a.fpeer = f.fpeer; a.fcpu = f.fcpu; a.herr = f.herr; a.ymiss = f.ymiss; a.ram = f.ram; a.rstride = f.ram_stride; a.loc = f.loc; a.hlog = f.hlog; a.fsl = f.fsl; a.rtl = f.rtl;
-    a.gu_type = (uint32_t) f.gu_type; a.d_type = (uint32_t) f.d_type;
+    a.gu_type = (uint32_t) f.gu_type; a.d_type = (uint32_t) f.d_type; a.rt_band = f.rt_band;
     a.qsa = q != nullptr; if (q == nullptr) { const size_t g = (size_t) (p.layer - (p.layer + 1) / 4); a.lgp = w.lgp; a.sh = w.sh + (g << 19); a.lg = w.lg + g * 32 * side::lp2::LC * 256; a.lgc = w.lgc + g * 32 * side::lp2::LC; return; }
     side::lp2::Qsa& o = a.q; o.wq = (const uint8_t*) q->wq; o.wk = (const uint8_t*) q->wk; o.wv = (const uint8_t*) q->wv; o.scores = w.scores; o.sel = w.sel; o.part = w.part; o.pm = w.pm; o.pl = w.pl; o.inv = w.inv;
 #define LQ(x) o.x = q->x;

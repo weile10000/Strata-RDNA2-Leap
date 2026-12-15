@@ -842,7 +842,8 @@ Verifier::~Verifier() {
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_,
+                     h_rt_res_, h_rt_, h_rt_log_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -1085,6 +1086,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+    if (ok && read_through()) {
+        ok = mapped((size_t) g.n_layers * (size_t) g.n_expert * 4, (void**) &h_rt_res_, (void**) &m_rt_res_) &&
+             mapped(3 * 128 * 4, (void**) &h_rt_, (void**) &m_rt_) &&
+             mapped((size_t) g.n_layers * 64 * 4, (void**) &h_rt_log_, (void**) &m_rt_log_);
+        if (ok) {
+            std::memset(h_rt_res_, 0xff, (size_t) g.n_layers * (size_t) g.n_expert * 4);
+            std::memset(h_rt_, 0, 3 * 128 * 4);
+            std::memset(h_rt_log_, 0, (size_t) g.n_layers * 64 * 4);
+        }
+    }
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
@@ -2742,8 +2753,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             strata::kernels::LayerFfn ff{};
             ff.router = (const uint16_t*) v.get("ffn_gate_inp.weight")->data; ff.sh_gate = (const uint16_t*) v.get("ffn_gate_inp_shexp.weight")->data;
             ff.shg = v.get("ffn_gate_shexp.weight")->native_data; ff.shu = v.get("ffn_up_shexp.weight")->native_data; ff.shd = v.get("ffn_down_shexp.weight")->native_data;
-            ff.res = hits_.d_res + l * g.n_expert; ff.base = hits_.cache_base; ff.slot_off = slot_off_d_; ff.blob = (long long) hits_.blob; ff.up_off = (long long) L.up_off; ff.down_off = (long long) L.down_off;
+            ff.res = (read_through() && m_rt_res_ != nullptr) ? (m_rt_res_ + l * g.n_expert) : (hits_.d_res + l * g.n_expert);
+            ff.base = hits_.cache_base; ff.slot_off = slot_off_d_; ff.blob = (long long) hits_.blob; ff.up_off = (long long) L.up_off; ff.down_off = (long long) L.down_off;
             ff.ram = ram_experts_[(size_t) l].first; ff.ram_stride = ram_experts_[(size_t) l].second;
+            if (read_through() && m_rt_ != nullptr) {
+                const int bd = rt_band_of(ff.ram_stride);
+                ff.rt_band = (uint32_t) bd;
+                ff.fsl = m_rt_ + bd * 128;
+                ff.rtl = m_rt_ + bd * 128 + 65;
+                ff.hlog = m_rt_log_ + l * 64;
+            }
             ff.ring = (uint32_t) (l - lb_ + 1);
             ff.apply0 = pending ? 2 : 0;
             ff.gu_type = f.gu_type; ff.d_type = f.d_type;
@@ -4714,6 +4733,11 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 
 bool Verifier::route_resident() {
     static const bool on = [] { const char* e = std::getenv("STRATA_RR"); return e != nullptr && e[0] == '2'; }();
+    return on;
+}
+
+bool Verifier::read_through() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_RT"); return route_resident() && e != nullptr && e[0] == '1'; }();
     return on;
 }
 

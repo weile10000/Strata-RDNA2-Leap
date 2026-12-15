@@ -22,6 +22,7 @@ struct LayerFfn {
     float* hx; void* hxq; int32_t* hids; float* hw; uint32_t* seq; const uint32_t *fpeer, *fcpu; uint32_t* herr; const float* ymiss; uint32_t ring; int apply0;
     const uint8_t* ram; long long ram_stride; const uint32_t* loc; int32_t* hlog; const uint32_t* fsl; uint32_t* rtl;
     int gu_type, d_type;   // per-layer expert quant types (23=IQ4_XS, 12=Q4_K, 13=Q5_K, 14=Q6_K)
+    uint32_t rt_band;      // STRATA_RT: free-slot size band (0..2)
 };
 struct LayerQsa {
     const void *wq, *wk, *wv; const uint16_t *wik, *wiq; const float *gq, *gk, *giq, *gik;

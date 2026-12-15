@@ -78,7 +78,7 @@ struct Args {                       // one a layer, in device memory
     Q81* hxq;                       // mapped: the doorbell's q8_1 image (or null)
     const u32 *fpeer, *fcpu; u32* herr; const float* ymiss;                           // mapped: the answers
     const uint8_t* ram; long long rstride;                                            // or null: this layer's experts in pinned host memory, an expert every rstride bytes: what no card holds (loc) is read from there
-    u32 gu_type, d_type;                                                              // per-layer expert quant types (23=IQ4_XS, 12=Q4_K, 13=Q5_K, 14=Q6_K)
+    u32 gu_type, d_type, rt_band;                                                     // per-layer expert quant types and RT size band (0..2)
     const u32* fsl; u32* rtl;                                                         // mapped, or null (STRATA_RT): this card's free slots (a count, then up to 64), and what the window put into them (1 << 31 | layer << 8 | expert)
     const u32* loc; int32_t* hlog;                                                    // mapped, resident routing only (or null): the experts a card holds (8 words); the window's picks (64) and the ones it went without (a bit an expert, 8 words a token)
     Q81* zx; u32* zseq; const _Float16* zh; const u32* zflag;                         // mapped, or null: the mixer's gate rows (4096 a token) are the other card's work: the read's q8_1 image and its doorbell, the rows and their flag
@@ -1228,7 +1228,7 @@ LP_FN int bell(LP_SIG) {
     int* sid = reinterpret_cast<int*>(lds); float* sw = lds + 64; u32 *occ = reinterpret_cast<u32*>(lds) + 128, *led = reinterpret_cast<u32*>(lds) + 640, *here = led + 8; int* ti = sid + 704; float* tv = lds + 768;
     u32* tl = reinterpret_cast<u32*>(lds) + 1024; (void) here;   // where each expert lies (bit 0: in host memory; 0: on the other card)
     if (!ring) { const int sl = ld<int>(a.res, i * 4); unsigned long long q = 0; const u32 oth = lp ? (ld<u32>(lp, (i >> 5) * 4) >> (i & 31)) & 1u : 0u; if (sl >= 0) q = (unsigned long long) a.base + (a.slot_off ? a.slot_off[sl] : (unsigned long long) sl * a.blob); else if (rp && !oth) q = ((unsigned long long) rp + (unsigned long long) i * a.rstride) | 1ull; tl[i] = (u32) q; tl[256 + i] = (u32) (q >> 32); }
-    const u32* fsl = (rfl(s_) & CREW) ? a.fsl : nullptr; u32* fl = tl + 512;   // the free slots' addresses, and how many there are
+    const u32* fsl = a.fsl; u32* fl = tl + 512;   // the free slots' addresses, and how many there are
     if (!ring && fsl) { if (i < 64) { const u32 sl = ld<u32>(fsl, 4 + i * 4); const unsigned long long q = (unsigned long long) a.base + (a.slot_off ? a.slot_off[sl] : (unsigned long long) sl * a.blob); fl[i] = (u32) q; fl[64 + i] = (u32) (q >> 32); } if (i == 64) fl[128] = ld<u32>(fsl, 0); }
     u32 go = opqs((rfl(s_) & OPEN) ? 1u : 0u);
 #pragma nounroll
@@ -1279,15 +1279,15 @@ LP_FN int bell(LP_SIG) {
             lbar(); if (go) LP_T(3)
             const unsigned long long L = led[0] | (unsigned long long) led[1] << 32, LR = led[4] | (unsigned long long) led[5] << 32; const int E = __builtin_popcountll(L), nr = __builtin_popcountll(LR); uint4 rc = make_uint4(0, 0, 0, 0); int at = 0, k0 = 0, c = 0;
             if (go && fsl && rfl(nr)) {   // experts in host memory: each gets a free slot of this card while there are any, comes over (fetch) while the others are computed, and goes last
-                if (i == 0) led[6] = __hip_atomic_fetch_add(&run.ctl[P_RTC].next, (u32) nr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                lbar(); k0 = rfl((int) led[6]); lbar(); c = rfl((int) fl[128]) - k0; c = c < 0 ? 0 : c > nr ? nr : c; }
+                if (i == 0) { const u32 bd = a.rt_band; u32* rc_p = bd == 0u ? &run.ctl[P_RTC].next : bd == 1u ? &run.ctl[P_RTC].done : &run.ctl[P_RTC].J; led[6] = __hip_atomic_fetch_add(rc_p, (u32) nr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+                lbar(); k0 = rfl((int) led[6]); lbar(); const int cap = rfl((int) fl[128]) > 63 ? 63 : rfl((int) fl[128]); c = cap - k0; c = c < 0 ? 0 : c > nr ? nr : c; }
             if (first) { const unsigned long long bl = (1ull << i) - 1; const int ir = __builtin_popcountll(LR & bl), ot = __builtin_popcountll(L & bl);
                 if (rm && ir < c) { const int k = k0 + ir; at = E - c + ir; rc = make_uint4(fl[k], fl[64 + k], (u32) m, (u32) (m >> 32)); a.rec[65 + ir] = make_uint4(pt.x & ~1u, pt.y, rc.x, rc.y); a.rtl[k] = 0x80000000u | (u32) (step >> 5) << 8 | (u32) e; }
                 else { at = ot - (ir < c ? ir : c); rc = make_uint4(pt.x & ~1u, pt.y, (u32) m, (u32) (m >> 32)); } }
             uint2 hl = make_uint2(0, 0); if (lp && i < T) { const u32 b = (u32) ((led[2] | (unsigned long long) led[3] << 32) >> (8 * i)) & 255u, l = b ? i * 8 + __builtin_ctz(b) : 0xffffffffu; hl = make_uint2(l, b ? __float_as_uint(sw[l]) : 0u); }   // the other card sums a token's picks into the first one's row
             if (go) {
-                if (i < n) a.w[i] = sw[i]; if (first) a.rec[at] = rc; if (lp && i < T) a.hl[i] = hl; if (i == 0) { a.rec[64] = make_uint4(E, c, led[2], led[3]); *(volatile u32*) &gu->pad[0] = c; }
-                sbar(); if (i == 0) *(volatile u32*) &gu->J = SHJ + 8 * E;   // opens the routed jobs
+                if (i < n) { a.w[i] = sw[i]; if (!lp && a.hlog) a.hlog[i] = e; } if (first) a.rec[at] = rc; if (lp && i < T) a.hl[i] = hl; if (i == 0) { a.rec[64] = make_uint4(E, c, led[2], led[3]); *(volatile u32*) &gu->pad[0] = c; }
+                sbar(); if (i == 0) *(volatile u32*) &gu->J = SHJ + (c && !(rfl(s_) & CREW) ? 4 : 0) + 8 * E;   // opens the routed jobs (and 4 fetch jobs in single-card RT)
                 LP_T(4) return -1; }
         }
         lbar(); go = opqs(1u);
@@ -1306,15 +1306,16 @@ LP_FN int fetch(LP_SIG) {
 #ifdef LP_PROF
     const unsigned long long t0 = rtc();
 #endif
+    const u32 n_gu = (u32) (a.down_off >> 14), bytes = (u32) a.rstride, n_tot = (bytes + 16383u) >> 14;
 #pragma nounroll
-    for (int q = 0; q < 2 * R; ++q) {   // 104 rows of 16 KB an expert, 4 KB a group: gate and up are the first 68
-        const uint4 d = rfl4(ld<uint4>(a.rec, (65 + (q >> 1)) * 16)); const uint8_t* s = (const uint8_t*) (d.x | (unsigned long long) d.y << 32); uint8_t* t = (uint8_t*) (d.z | (unsigned long long) d.w << 32); const u32 n = q & 1 ? 104 : 68, o0 = job0 * 4096 + tid * 16; u32 u = q & 1 ? 68 : 0; uint4 x[4], y[4];
+    for (int q = 0; q < 2 * R; ++q) {   // variable-size expert blob in 16 KB stripes (4 KB a group): gate+up first, then down
+        const uint4 d = rfl4(ld<uint4>(a.rec, (65 + (q >> 1)) * 16)); const uint8_t* s = (const uint8_t*) (d.x | (unsigned long long) d.y << 32); uint8_t* t = (uint8_t*) (d.z | (unsigned long long) d.w << 32); const u32 n = q & 1 ? n_tot : n_gu, o0 = job0 * 4096 + tid * 16; u32 u = q & 1 ? n_gu : 0; uint4 x[4], y[4];
         auto in = [&](u32 r, uint4* v) {
 #pragma unroll
-            for (int k = 0; k < 4; ++k) v[k] = ld<uint4>(s, o0 + (r + k) * 16384); };
+            for (int k = 0; k < 4; ++k) { const u32 o = o0 + (r + k) * 16384u; v[k] = o < bytes ? ld<uint4>(s, o) : make_uint4(0, 0, 0, 0); } };
         auto out = [&](u32 r, const uint4* v) {
 #pragma unroll
-            for (int k = 0; k < 4; ++k) st<uint4>(t, o0 + (r + k) * 16384, v[k]); };
+            for (int k = 0; k < 4; ++k) { const u32 o = o0 + (r + k) * 16384u; if (o < bytes) st<uint4>(t, o, v[k]); } };
         in(u, x);
 #pragma nounroll
         for (;;) { if (u + 4 < n) in(u + 4, y); out(u, x); u += 4; if (u >= n) break; if (u + 4 < n) in(u + 4, x); out(u, y); u += 4; if (u >= n) break; }
@@ -1327,8 +1328,11 @@ LP_FN int fetch(LP_SIG) {
 }
 // ---- 64 hidden rows of one routed expert: gate and up (IQ4_XS), SwiGLU, q8_1; its tokens two at a time
 LP_FN int gu_job(LP_SIG) {
-    LP_PRO LP_GATE const uint4 gv = sld4(run.ctl + step); const int J = (int) gv.z, fq = ((job0 - J) >> 3) + (int) gv.w; if (job0 >= J) return -3;
-    LP_NEXT const u32 job = job0 - SHJ; if (fq >= 0) fetched(run, step + P_FE - P_GU, 2 * fq + 1, tid);   // the last ones may still be on their way from host memory
+    LP_PRO LP_GATE const uint4 gv = sld4(run.ctl + step); const int J = (int) gv.z, has_f = (gv.w != 0u && !(rfl(s_) & CREW)) ? 4 : 0; if (job0 >= J) return -3;
+    LP_NEXT
+    if (has_f && job0 < SHJ + 4) { (void) rfl(fetch<T>(tid, s_, job0 - SHJ, run_, lds_)); if (nj_ >= J) nj_ = 0x7fffffff; LP_LEFT return -1; }
+    const int fq = ((job0 - J) >> 3) + (int) gv.w;
+    const u32 job = job0 - SHJ - has_f; if (fq >= 0) fetched(run, step + P_FE - P_GU, 2 * fq + 1, tid);   // the last ones may still be on their way from host memory
     const int b = job & 7, grp = wave >> 2, sub = lane & 7, sb = (wave & 1) * 4 + (lane >> 3);
     const uint4 e4 = rfl4(ld<uint4>(a.rec, (job >> 3) * 16)); const uint8_t* w = (const uint8_t*) (e4.x | (unsigned long long) e4.y << 32);
     const Q81* xq = a.xq[1]; Q81* hq = a.hq;

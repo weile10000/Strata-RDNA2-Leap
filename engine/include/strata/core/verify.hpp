@@ -243,6 +243,12 @@ public:
     bool commit_deferred() const;
 
     static bool route_resident();
+    static bool read_through();
+    static int rt_band_of(long long blob_bytes) { return blob_bytes <= 1835008 ? 0 : blob_bytes <= 1900544 ? 1 : 2; }
+    int32_t* rt_res() const { return h_rt_res_; }
+    uint32_t* rt_free(int band) const { return h_rt_ ? h_rt_ + band * 128 : nullptr; }
+    uint32_t* rt_log(int band) const { return h_rt_ ? h_rt_ + band * 128 + 65 : nullptr; }
+    const int32_t* rt_pick_log() const { return h_rt_log_; }
     void set_ram_experts(std::vector<std::pair<const uint8_t*, long long>> v) { ram_experts_ = std::move(v); }
 
     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
@@ -793,6 +799,9 @@ private:
     bool peer_autonomous_ = false;
     bool log_dirty_ = false;   // kept tokens sit in the GDN layers' logs (rdna_prog2), not yet in their states
     std::vector<std::pair<const uint8_t*, long long>> ram_experts_;   // STRATA_RR=2: per-layer pinned RAM base & stride
+    int32_t *h_rt_res_ = nullptr, *m_rt_res_ = nullptr;               // STRATA_RT=1: mapped residency table [n_layers * 256]
+    uint32_t *h_rt_ = nullptr, *m_rt_ = nullptr;                      // STRATA_RT=1: 3 bands x {count, fsl[64], rtl[63]}
+    int32_t *h_rt_log_ = nullptr, *m_rt_log_ = nullptr;               // STRATA_RT=1: mapped router pick log [n_layers * 64]
 
     // device
     void* arena_ = nullptr;
