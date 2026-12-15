@@ -339,6 +339,10 @@ bool env_on(const char* name) {
     const char* e = std::getenv(name);
     return e != nullptr && e[0] != 0 && e[0] != '0';
 }
+bool host_timing_on() {   // P0 breakdown: host launch/sync timers without the stage profiler's overhead
+    static const bool v = env_on("STRATA_LAUNCH_PROBE");
+    return v;
+}
 #if defined(STRATA_USE_HIP)
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
@@ -3969,8 +3973,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
+        const bool host_timing = prof_on_ || host_timing_on();
+        const Clock::time_point t_launch = host_timing ? Clock::now() : Clock::time_point{};
         launch_o.emplace(ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T], cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
+        if (host_timing) ms_launch += ms_since(t_launch);
         const cudaError_t le = launch_o->status();
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);
@@ -4220,7 +4227,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
 #endif
     trace_ev("SYNC", -1, -1, 0);
+    const bool host_timing = prof_on_ || host_timing_on();
+    const Clock::time_point t_sync = host_timing ? Clock::now() : Clock::time_point{};
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (host_timing) ms_sync += ms_since(t_sync);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
@@ -4232,7 +4242,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     commit_pending_ = false;
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     if (copy_used_) {
+        const Clock::time_point t_csync = host_timing ? Clock::now() : Clock::time_point{};
         cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
+        if (host_timing) ms_sync += ms_since(t_csync);
         copy_used_ = false;
     }
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);

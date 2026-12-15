@@ -60,6 +60,10 @@ Dflash2Drafter::~Dflash2Drafter() {
                          (long long) resident_failures_, resident_failed_ ? "fallback" : "re-enabled");
         kernels::df2_prog_free(prog_);
     }
+    if (timing_ && rounds > 0)
+        std::fprintf(stderr, "strata dflash2 timing: %.3f ms/round (ctx_wait %.3f, submit %.3f, sync %.3f, readout %.3f, GPU %.3f; rounds %lld)\n",
+                     ms_draft / (double) rounds, ms_ctxwait / (double) rounds, ms_submit / (double) rounds,
+                     ms_sync / (double) rounds, ms_read / (double) rounds, ms_gpu / (double) rounds, (long long) rounds);
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
@@ -1392,7 +1396,9 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
 
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
+    const Clock::time_point t_ctx0 = timing_ ? Clock::now() : Clock::time_point{};
     if (!context_wait(err)) return false;
+    if (timing_) ms_ctxwait += ms_since(t_ctx0);
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
     launch_taps_ = taps;
     launch_anchor_ = anchor;
@@ -1417,6 +1423,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     std::atomic_thread_fence(std::memory_order_seq_cst);
     log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
+    const Clock::time_point t_sub0 = timing_ ? Clock::now() : Clock::time_point{};
     if (prof_) {   // the same round without its graph, an event after every stage
         cudaStreamSynchronize(cs_);
         for (cudaEvent_t e : prof_->ev) cudaEventDestroy(e);   // the stamps of context() calls are not a round
@@ -1428,6 +1435,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         prof_collect();
     } else
     if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (timing_) ms_submit += ms_since(t_sub0);
     if (timing_) cudaEventRecord(ev_b_, cs_);
     (void) cudaStreamQuery(cs_);
     launch_t0_ = t0;
@@ -1444,7 +1452,9 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
+    const Clock::time_point t_sync0 = timing_ ? Clock::now() : Clock::time_point{};
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (timing_) ms_sync += ms_since(t_sync0);
     if (launch_used_prog_ && prog_ && !resident_failed_) {
         static const int inject = [] {
             const char* v = std::getenv("STRATA_DF2_WATCHDOG_INJECT");
@@ -1458,12 +1468,14 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
             return draft_launch(launch_taps_, n_new, pos0, launch_anchor_, err) && draft_finish(drafts, probs, err);
         }
     }
+    const Clock::time_point t_read0 = timing_ ? Clock::now() : Clock::time_point{};
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
     }
+    if (timing_) ms_read += ms_since(t_read0);
     if (timing_) {
         float ms = 0;
         if (cudaEventElapsedTime(&ms, ev_a_, ev_b_) == cudaSuccess) ms_gpu += ms;

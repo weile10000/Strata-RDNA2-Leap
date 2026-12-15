@@ -161,6 +161,7 @@ public:
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
     double ms_draft = 0, ms_gpu = 0, ms_ctx = 0, ms_capture = 0;
+    double ms_ctxwait = 0, ms_submit = 0, ms_sync = 0, ms_read = 0;   // STRATA_DF2_TIMING host split (ms, all rounds)
     int64_t rounds = 0;
 
 private:

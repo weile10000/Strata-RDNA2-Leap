@@ -25076,6 +25076,7 @@ int main(int argc, char** argv) {
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
+        double verify_run_ms = 0;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
@@ -25342,7 +25343,10 @@ int main(int argc, char** argv) {
             else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
-            if (!ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err)) {
+            const Clock::time_point t_ver0 = Clock::now();
+            const bool ver_ok = ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            verify_run_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_ver0).count();
+            if (!ver_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
@@ -25513,6 +25517,10 @@ int main(int argc, char** argv) {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+        if (rounds > 0 && (std::getenv("STRATA_VERIFY_PROFILE") != nullptr || std::getenv("STRATA_LAUNCH_PROBE") != nullptr))
+            std::printf("%-24s run %.3f  launch %.3f  wait %.3f  pool %.3f  host %.3f  sync %.3f  commit %.3f ms/round\n",
+                        "verify host", verify_run_ms / rounds, ver.ms_launch / rounds, ver.ms_wait / rounds,
+                        ver.ms_pool / rounds, ver.ms_host / rounds, ver.ms_sync / rounds, ver.ms_commit / rounds);
         if (rounds > 0)
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
                         "CPU pool call %.3f ms/round", "pool multi", pool.ms_multi_gu / rounds,
