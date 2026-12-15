@@ -55,6 +55,9 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (prog_) {
         if (const unsigned e = kernels::df2_prog_error(prog_))
             std::fprintf(stderr, "strata dflash2: resident program watchdog triggered at phase %u (STRATA_SIDE & 64)\n", e & 0xffu);
+        if (resident_failures_ > 0)
+            std::fprintf(stderr, "strata dflash2: resident program watchdog fallbacks this run: %lld (final state: %s)\n",
+                         (long long) resident_failures_, resident_failed_ ? "fallback" : "re-enabled");
         kernels::df2_prog_free(prog_);
     }
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
@@ -609,6 +612,7 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const uint8_t* xq, const 
 }
 
 bool Dflash2Drafter::prog_ready() {
+    if (resident_failed_) return false;   // runtime watchdog: never launch bit 64 again in this request
     if (prog_state_ != 0) return prog_state_ > 0;
     prog_state_ = -1;
     if (!kernels::df2_prog_on()) return false;
@@ -647,6 +651,29 @@ bool Dflash2Drafter::prog_ready() {
     }
     prog_state_ = 1;
     return true;
+}
+
+bool Dflash2Drafter::resident_watchdog(const char* where) {
+    if (!prog_) return false;
+    const unsigned e = kernels::df2_prog_error(prog_);
+    if (e == 0) return false;
+    resident_fail(e, where);
+    return true;
+}
+
+void Dflash2Drafter::resident_fail(unsigned err, const char* where) {
+    ++resident_failures_;
+    resident_failed_ = true;
+    std::fprintf(stderr, "strata dflash2: resident program watchdog triggered at phase %u (err 0x%x) during %s; "
+                         "falling back to the non-resident draft path for this request (STRATA_SIDE & 64 off)\n",
+                 err & 0xffu, err, where);
+    std::fflush(stderr);
+    if (prog_) kernels::df2_prog_reset(prog_);
+    for (cudaGraphExec_t& g : exec_) {
+        if (g) cudaGraphExecDestroy(g);
+        g = nullptr;
+    }
+    graph_taps_ = nullptr;
 }
 
 void Dflash2Drafter::prog_launch(const float* taps, int n, int first, int last, cudaStream_t cs) {
@@ -1020,6 +1047,9 @@ void Dflash2Drafter::reset() {
     cur_ = Lineage{};
     stash_.clear();
     invalidate_ring();
+    resident_failed_ = false;
+    watchdog_injected_ = false;
+    if (prog_) kernels::df2_prog_reset(prog_);
 }
 
 void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
@@ -1141,6 +1171,12 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
     resume = std::max<int64_t>(0, std::min(resume, n));
     if (cold) *cold = false;
+    if (resident_failed_) {   // a new request tries the resident program again; its err/ctl are already reset
+        resident_failed_ = false;
+        if (prog_) kernels::df2_prog_reset(prog_);
+        std::fprintf(stderr, "strata dflash2: resident program re-enabled for the next request (%lld fallback(s) so far)\n",
+                     (long long) resident_failures_);
+    }
     ++ring_stats.requests;
     last_rebuilt = last_missing = 0;
     last_ms = 0;
@@ -1313,6 +1349,10 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         log_stage(pos0 + r0, m);
         if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, cs_, err)) return false;
         if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        if (resident_watchdog("context")) {   // redo this chunk through the non-resident path
+            if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, cs_, err)) return false;
+            if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        }
         log_flush();
     }
     have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
@@ -1341,6 +1381,7 @@ bool Dflash2Drafter::context_wait(std::string& err) {
     ctx_pending_ = false;
     const OnDevice on_device(device_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (resident_watchdog("context_wait")) { pend_pos0_ = -1; return true; }   // rows missing: drafts are poor, the target is untouched
     log_flush();
     return true;
 }
@@ -1353,6 +1394,9 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
     if (n_new < 1 || n_new > kRows) { err = "dflash2: draft rows out of range"; return false; }
+    launch_taps_ = taps;
+    launch_anchor_ = anchor;
+    launch_used_prog_ = prog_ready();
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
@@ -1401,6 +1445,19 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (launch_used_prog_ && prog_ && !resident_failed_) {
+        static const int inject = [] {
+            const char* v = std::getenv("STRATA_DF2_WATCHDOG_INJECT");
+            return v != nullptr && v[0] != '\0' ? std::max(0, std::atoi(v)) : 0;
+        }();
+        if (inject > 0 && !watchdog_injected_) {
+            kernels::df2_prog_inject_error(prog_, 0x100u + (unsigned) inject);
+            watchdog_injected_ = true;
+        }
+        if (resident_watchdog("draft_finish")) {   // this round's drafts are suspect: rerun it non-resident
+            return draft_launch(launch_taps_, n_new, pos0, launch_anchor_, err) && draft_finish(drafts, probs, err);
+        }
+    }
     log_flush();
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;

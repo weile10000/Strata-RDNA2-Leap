@@ -556,6 +556,16 @@ unsigned df2_prog_error(void* state) {
     if (state) cudaMemcpy(&e, ((DfProgState*) state)->err, 4, cudaMemcpyDeviceToHost);
     return e;
 }
+void df2_prog_reset(void* state) {
+    if (!state) return;
+    DfProgState* d = (DfProgState*) state;
+    cudaMemset(d->err, 0, sizeof(d->err));
+    cudaMemset(d->ctl, 0, sizeof(d->ctl));
+}
+void df2_prog_inject_error(void* state, unsigned code) {   // test hook (STRATA_DF2_WATCHDOG_INJECT)
+    if (!state) return;
+    cudaMemcpy(((DfProgState*) state)->err, &code, 4, cudaMemcpyHostToDevice);
+}
 void df2_prog(const Df2Prog& p, int first, int last, void* stream) {
     char* d = (char*) p.state;
     side::dp::Args a{};
@@ -592,6 +602,8 @@ bool df2_prog_on() { return false; }
 void* df2_prog_alloc(const Df2ProgLayer*, int, const void*, const void*, size_t, const float*) { return nullptr; }
 void df2_prog_free(void*) {}
 unsigned df2_prog_error(void*) { return 0; }
+void df2_prog_reset(void*) {}
+void df2_prog_inject_error(void*, unsigned) {}
 void df2_prog(const Df2Prog&, int, int, void*) {}
 
 #endif

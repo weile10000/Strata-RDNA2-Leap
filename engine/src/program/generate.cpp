@@ -25297,8 +25297,13 @@ int main(int argc, char** argv) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : draft_on ? drafts[(size_t) i - 1]
-                                                    : at < oracle.size() ? (int32_t) oracle[at] : 0;
+                // A bench oracle replaces the drafter's proposals as well: before this, --spec-oracle was ignored
+                // whenever a drafter was loaded, so a follow run measured the drafter's acceptance instead.
+                int32_t d;
+                if (from_sfx) d = sbuf[(size_t) i - 1];
+                else if (!oracle.empty() && at < oracle.size()) d = (int32_t) oracle[at];
+                else if (draft_on) d = drafts[(size_t) i - 1];
+                else d = 0;
                 if (i >= T_mtp) d = cbuf[(size_t) (i - T_mtp)];
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
                 window[(size_t) i] = d;

@@ -232,10 +232,18 @@ private:
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     void* prog_ = nullptr;          ///< STRATA_SIDE & 64: resident program state (kernels::df2_prog_alloc)
     int prog_state_ = 0;            ///< 0 not asked yet, 1 on, -1 off
+    bool resident_failed_ = false;  ///< runtime watchdog tripped: bit 64 off for this request, retried next request
+    int64_t resident_failures_ = 0; ///< watchdog fallbacks this process
+    bool watchdog_injected_ = false;///< the test hook fired once
+    const float* launch_taps_ = nullptr;   ///< draft_launch arguments kept for a non-resident retry
+    int32_t launch_anchor_ = 0;
+    bool launch_used_prog_ = false;
     bool prog_one_ = false;         ///< capture(): context phases ride in block's launch (one launch per round)
     const float* prog_taps_ = nullptr;
     int prog_n_ = 0;
     bool prog_ready();
+    bool resident_watchdog(const char* where);
+    void resident_fail(unsigned err, const char* where);
     void prog_launch(const float* taps, int n, int first, int last, cudaStream_t cs);
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
