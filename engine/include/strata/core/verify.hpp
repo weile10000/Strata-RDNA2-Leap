@@ -244,7 +244,8 @@ public:
 
     static bool route_resident();
     static bool read_through();
-    static int rt_band_of(long long blob_bytes) { return blob_bytes <= 1835008 ? 0 : blob_bytes <= 1900544 ? 1 : 2; }
+    static int rt_band_of(int64_t layer, long long blob_bytes) { return blob_bytes <= 1835008 ? 0 : blob_bytes <= 1900544 ? (layer < 20 ? 1 : 2) : 3; }
+    static int rt_slot_band(int64_t slot, long long room_bytes) { return room_bytes <= 1835008 ? 0 : room_bytes <= 1900544 ? ((slot & 1) ? 2 : 1) : 3; }
     int32_t* rt_res() const { return h_rt_res_; }
     uint32_t* rt_free(int band) const { return h_rt_ ? h_rt_ + band * 128 : nullptr; }
     uint32_t* rt_log(int band) const { return h_rt_ ? h_rt_ + band * 128 + 65 : nullptr; }

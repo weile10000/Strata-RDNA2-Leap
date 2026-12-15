@@ -24737,14 +24737,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        // STRATA_RT=1: single-card LRU read-through with 3 size bands matching SC117 variable-size cache slots
+        // STRATA_RT=1: single-card LRU read-through with 4 size bands (L0-7, L8-19, L20-31, L32-39 -> up to 252 free slots/window)
         struct {
             bool on = false;
             uint32_t clock = 10241;
             std::vector<uint32_t> used;
             std::vector<int32_t> who;
             std::vector<uint8_t> sband;
-            std::vector<std::pair<uint32_t, int32_t>> old[3];
+            std::vector<std::pair<uint32_t, int32_t>> old[4];
             int64_t in = 0, full = 0;
         } rt;
         auto rt_empty = [&](int b, int n) {
@@ -24784,7 +24784,7 @@ int main(int argc, char** argv) {
                         if (s >= 0) rt.used[(size_t) s] = rt.clock;
                     }
             }
-            for (int b = 0; b < 3; ++b) {
+            for (int b = 0; b < 4; ++b) {
                 uint32_t *f = ver.rt_free(b), *in = ver.rt_log(b);
                 uint32_t k = 0;
                 for (; k < f[0] && k < 63 && (in[k] >> 31) != 0; ++k) {
@@ -24813,7 +24813,7 @@ int main(int argc, char** argv) {
             rt.who.assign((size_t) xcache.slots(), -1);
             rt.sband.assign((size_t) xcache.slots(), 0);
             for (int64_t s = 0; s < xcache.slots(); ++s)
-                rt.sband[(size_t) s] = (uint8_t) strata::core::Verifier::rt_band_of((long long) xcache.slot_room((int32_t) s));
+                rt.sband[(size_t) s] = (uint8_t) strata::core::Verifier::rt_slot_band(s, (long long) xcache.slot_room((int32_t) s));
             for (size_t i = 0; i < host_res.size(); ++i)
                 if (host_res[i] >= 0) rt.who[(size_t) host_res[i]] = (int32_t) i;
             for (size_t r = 0; r < profile.size() && r < 10240; ++r) {
@@ -24822,12 +24822,13 @@ int main(int argc, char** argv) {
             }
             const char* e = std::getenv("STRATA_RT_FREE");
             const int nf = e != nullptr ? std::max(1, std::min(63, std::atoi(e))) : 0;
-            rt_empty(0, nf > 0 ? nf : 32);
+            rt_empty(0, nf > 0 ? nf : 48);
             rt_empty(1, nf > 0 ? nf : 60);
-            rt_empty(2, nf > 0 ? nf : 32);
+            rt_empty(2, nf > 0 ? nf : 60);
+            rt_empty(3, nf > 0 ? nf : 48);
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            std::fprintf(stderr, "strata rt: single-card LRU read-through active (free slots by band: %u/%u/%u of %lld slots; STRATA_RT=1)\n",
-                         ver.rt_free(0)[0], ver.rt_free(1)[0], ver.rt_free(2)[0], (long long) xcache.slots());
+            std::fprintf(stderr, "strata rt: single-card LRU read-through active (free slots by band: %u/%u/%u/%u of %lld slots; STRATA_RT=1)\n",
+                         ver.rt_free(0)[0], ver.rt_free(1)[0], ver.rt_free(2)[0], ver.rt_free(3)[0], (long long) xcache.slots());
         }
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {

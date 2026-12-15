@@ -1088,11 +1088,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (ok && read_through()) {
         ok = mapped((size_t) g.n_layers * (size_t) g.n_expert * 4, (void**) &h_rt_res_, (void**) &m_rt_res_) &&
-             mapped(3 * 128 * 4, (void**) &h_rt_, (void**) &m_rt_) &&
+             mapped(4 * 128 * 4, (void**) &h_rt_, (void**) &m_rt_) &&
              mapped((size_t) g.n_layers * 64 * 4, (void**) &h_rt_log_, (void**) &m_rt_log_);
         if (ok) {
             std::memset(h_rt_res_, 0xff, (size_t) g.n_layers * (size_t) g.n_expert * 4);
-            std::memset(h_rt_, 0, 3 * 128 * 4);
+            std::memset(h_rt_, 0, 4 * 128 * 4);
             std::memset(h_rt_log_, 0, (size_t) g.n_layers * 64 * 4);
         }
     }
@@ -2757,7 +2757,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             ff.base = hits_.cache_base; ff.slot_off = slot_off_d_; ff.blob = (long long) hits_.blob; ff.up_off = (long long) L.up_off; ff.down_off = (long long) L.down_off;
             ff.ram = ram_experts_[(size_t) l].first; ff.ram_stride = ram_experts_[(size_t) l].second;
             if (read_through() && m_rt_ != nullptr) {
-                const int bd = rt_band_of(ff.ram_stride);
+                const int bd = rt_band_of(l, ff.ram_stride);
                 ff.rt_band = (uint32_t) bd;
                 ff.fsl = m_rt_ + bd * 128;
                 ff.rtl = m_rt_ + bd * 128 + 65;

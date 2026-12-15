@@ -1279,7 +1279,7 @@ LP_FN int bell(LP_SIG) {
             lbar(); if (go) LP_T(3)
             const unsigned long long L = led[0] | (unsigned long long) led[1] << 32, LR = led[4] | (unsigned long long) led[5] << 32; const int E = __builtin_popcountll(L), nr = __builtin_popcountll(LR); uint4 rc = make_uint4(0, 0, 0, 0); int at = 0, k0 = 0, c = 0;
             if (go && fsl && rfl(nr)) {   // experts in host memory: each gets a free slot of this card while there are any, comes over (fetch) while the others are computed, and goes last
-                if (i == 0) { const u32 bd = a.rt_band; u32* rc_p = bd == 0u ? &run.ctl[P_RTC].next : bd == 1u ? &run.ctl[P_RTC].done : &run.ctl[P_RTC].J; led[6] = __hip_atomic_fetch_add(rc_p, (u32) nr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+                if (i == 0) { const u32 bd = a.rt_band; u32* rc_p = bd == 0u ? &run.ctl[P_RTC].next : bd == 1u ? &run.ctl[P_RTC].done : bd == 2u ? &run.ctl[P_RTC].J : &run.ctl[P_RTC].pad[0]; led[6] = __hip_atomic_fetch_add(rc_p, (u32) nr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
                 lbar(); k0 = rfl((int) led[6]); lbar(); const int cap = rfl((int) fl[128]) > 63 ? 63 : rfl((int) fl[128]); c = cap - k0; c = c < 0 ? 0 : c > nr ? nr : c; }
             if (first) { const unsigned long long bl = (1ull << i) - 1; const int ir = __builtin_popcountll(LR & bl), ot = __builtin_popcountll(L & bl);
                 if (rm && ir < c) { const int k = k0 + ir; at = E - c + ir; rc = make_uint4(fl[k], fl[64 + k], (u32) m, (u32) (m >> 32)); a.rec[65 + ir] = make_uint4(pt.x & ~1u, pt.y, rc.x, rc.y); a.rtl[k] = 0x80000000u | (u32) (step >> 5) << 8 | (u32) e; }
