@@ -13,7 +13,7 @@
 #pragma once
 extern "C" { __device__ float __ocml_native_exp_f32(float); __device__ float __ocml_native_recip_f32(float); __device__ float __ocml_native_rsqrt_f32(float); }
 namespace strata::kernels::side::lp2 {
-constexpr int NG = 40, NP = 32, SHJ = 8, RXJ = 5;    // groups, steps a layer, jobs of the shared expert's gate / up, jobs that send the activations (beside the router's 33)
+constexpr int PLJ = 40, NP = 32, SHJ = 8, RXJ = 5;    // PLE jobs, steps a layer, jobs of the shared expert's gate / up, jobs that send the activations (beside the router's 33)
 constexpr u32 SELW = 2051, SELS = 552, PCH = 17, PST = 20;   // cells a query attends to; words of a selection (zeros after it; the last: its count); 128-cell pieces of it, and their stride
 constexpr int PRJ = 256;                     // LP_PROF: jobs a step keeps
 constexpr int LN = 24, LC = 32, STALE = 1 << 16;                // GDN: kept tokens a window may find in the log; the log's slots
@@ -97,7 +97,7 @@ typedef const __attribute__((address_space(4))) Qsa KQ;
 constexpr int PFW = 2, ZW = 8 + 1024 + 8192;   // ZW: the LDS word that remembers the last layer whose gate rows this group saw arrive
 struct Seg { unsigned long long base; u32 at, bytes; };   // a tensor: its first chunk in the stream, its size
 typedef const __attribute__((address_space(4))) Seg KSeg;
-struct Run { const Args* tab; Ctl* ctl; u32* err; unsigned long long* prof; const int32_t* step; int s0, s1, commit; const Seg* seg; u32 look, near, pfm, pfw, crew, deep; int T; const int32_t* any; };   // T: the window's width, or 0: *any holds it (0 there: the window was called off)
+struct Run { const Args* tab; Ctl* ctl; u32* err; unsigned long long* prof; const int32_t* step; int s0, s1, commit; const Seg* seg; u32 look, near, pfm, pfw, crew, deep, ng; int T; const int32_t* any; };   // T: the window's width, or 0: *any holds it (0 there: the window was called off)
 //   // step: T x {position, cells, blocks, width}; look: stripes of NG x pfw chunks; near: no new chunk once this few jobs are left; pfm: the phases whose gates read ahead
 
 __device__ __forceinline__ uint4 sld4(const void* p) { uint4 v; asm volatile("s_load_dwordx4 %0, %1, 0x0 glc dlc\n\ts_waitcnt lgkmcnt(0)" : "=s"(v) : "s"(p) : "memory"); return v; }
@@ -205,9 +205,10 @@ constexpr int OPEN = 1 << 20, LONG = 1 << 21, CREW = 1 << 22;   // in s: no gate
 #define LP_GATE { const int g_ = rfl(gate<T>(LP_ARG)); if (g_ != -1) return g_; }
 template <class P> __device__ __forceinline__ unsigned long long rflp(P* p) { const unsigned long long v = (unsigned long long) p; return (unsigned long long) (u32) rfl((int) (u32) v) | (unsigned long long) (u32) rfl((int) (u32) (v >> 32)) << 32; }
 // jobs a phase, a byte each (255: the program decides)
-template <int T> __device__ __forceinline__ int Jst(int p) {
-    constexpr unsigned long long N = 4 * T, j0 = N | 36ull << 8 | 32ull << 16 | (unsigned long long) NG << 24 | 32ull << 32 | 120ull << 40 | (3ull * T + 1) << 48 | 32ull << 56,
-        j1 = T | 1ull << 8 | 255ull << 16 | 16ull * T << 24 | (unsigned long long) NG << 32 | N << 40 | 36ull << 48 | 32ull << 56, j2 = (33ull + RXJ) | 2ull << 8 | 255ull << 16 | 1ull << 24 | 40ull << 32 | 32ull << 40;
+template <int T> __device__ __forceinline__ int Jst(int p, u32 ng) {
+    if (p == P_QZ || p == P_OUT) return (int) ng;
+    constexpr unsigned long long N = 4 * T, j0 = N | 36ull << 8 | 32ull << 16 | 40ull << 24 | 32ull << 32 | 120ull << 40 | (3ull * T + 1) << 48 | 32ull << 56,
+        j1 = T | 1ull << 8 | 255ull << 16 | 16ull * T << 24 | 40ull << 32 | N << 40 | 36ull << 48 | 32ull << 56, j2 = (33ull + RXJ) | 2ull << 8 | 255ull << 16 | 1ull << 24 | 40ull << 32 | 32ull << 40;
     return (int) ((p & 16 ? j2 : p & 8 ? j1 : j0) >> (8 * (p & 7))) & 255; }
 typedef u32 V16 __attribute__((ext_vector_type(16))); typedef u32 V32 __attribute__((ext_vector_type(32)));   // registers a uniform index can walk (a plain array would live in scratch memory)
 typedef _Float16 H2 __attribute__((ext_vector_type(2))); typedef float F8 __attribute__((ext_vector_type(8)));
@@ -251,7 +252,7 @@ LP_FN int gate(LP_SIG) {
                 spin = 0; }   // a routed expert's job: the plan sets the phase's job count when it is written
 #pragma nounroll
             for (;;) {
-                const uint4 v = sld4(ctl + (own ? st_ : q)); const int m = v.z ? (int) v.z : Jst<T>(q & 31), n = p == P_BELL ? 33 : up ? 32 : m;
+                const uint4 v = sld4(ctl + (own ? st_ : q)); const int m = v.z ? (int) v.z : Jst<T>(q & 31, r.ng), n = p == P_BELL ? 33 : up ? 32 : m;
                 if (own) { if (v.z) break; if (spin > 100u && !(s & CREW)) { const uint4 rt = sld4(ctl + q - 1); if ((int) rt.x < 33 + RXJ) { if ((int) sld4(ctl + q - 2).y >= 32) { dec = q - 1; break; } } else if ((int) rt.y >= 33 && (int) sld4(ctl + q).x < 2) { dec = q; break; } } }
                 else if (n != 255) { const int y = (int) (up ? v.y & 63u : v.y); if (y >= n) break; if (far && n > nr && y + nr >= n) { far = false; if (tid == 0) *(volatile int*) (sd + 4) = 1; } if (spin > 100u && !(s & CREW) && (int) v.x < m && (p != P_BELL || (int) sld4(ctl + q - 1).y >= 32)) { dec = q; break; } }   // (a bell job waits here before the router's phase is open)
                 if (spin == 0u && far && tid == 0) *(volatile int*) (sd + 4) = 2;   // not there yet
@@ -259,13 +260,13 @@ LP_FN int gate(LP_SIG) {
             }
             if (tid == 0) { *sd = dec; *(volatile int*) (sd + 4) = 1; }
         } else if (tid < 32 + 32 * PFW) {
-            KRun& r = *(KRun*) rflp(run_); const Seg* sg = r.seg; const u32 pw = r.pfw; if (sg && (u32) rfl(tid >> 5) <= pw && ((r.pfm >> (s & 31)) & 1u)) {
+            KRun& r = *(KRun*) rflp(run_); const Seg* sg = r.seg; const u32 pw = r.pfw, stride = r.ng * pw; if (sg && (u32) rfl(tid >> 5) <= pw && ((r.pfm >> (s & 31)) & 1u)) {
                 const int w = rfl(tid >> 5); KA& a = ((KA*) r.tab)[(s & (OPEN - 1)) >> 5]; const u32 at = a.pfs[s & 31], k = rfl(sd[7]) * pw + w - 1; u32 pos = rfl(sd[4 + w]), end = at + r.look; KSeg* g = (KSeg*) sg + a.sg0;
                 if (pos < at) pos = at; if (end > a.pfe) end = a.pfe;
                 if (r.pfm >> 31)   // a gate that is already open reads nothing ahead
 #pragma nounroll
                     while (rfl(*(volatile int*) (sd + 4)) == 0) {}
-                pos += rahead(g, pos * (NG * pw) + k, end * (NG * pw), NG * pw, tid & 31, r.deep, lds_);
+                pos += rahead(g, pos * stride + k, end * stride, stride, tid & 31, r.deep, lds_);
                 if ((tid & 31) == 0) sd[4 + w] = pos; } }
         lbar(); const int d = rfl(*sd); lbar(); if (tid == 0) sd[4] = 0;
         if (d != -1) return d;
@@ -363,7 +364,7 @@ template <int T> __device__ __forceinline__ void norm_body(KA& a, int commit, in
 // A gated row's norm is one factor a stream (the gates are small, 0.0003 to 0.04: eps counts), so the history is the value rows and these factors by position: a commit moves nothing.  A token past the third waits for the factor of the one three before it.
 LP_FN int ple_mix(LP_SIG) {
     LP_PRO const u32 t = job0 >> 2, s = job0 & 3, wo = s * 8192 + tid * 16, o = t * 32768 + wo, bo = t * 8192 + tid * 16, cp = s * 16384 + tid * 32;
-    ready(run, P_PL, ~0u, NG, tid, lds_);
+    ready(run, P_PL, ~0u, PLJ, tid, lds_);
     const u32 pos = (u32) sld4(run.step).x + t; const float *ky = a.pkey, *rg = a.pring, *gk = a.pgk, *gq = a.pgq, *gc = a.pgc, *ac = a.acc, *hs = a.hs; float* cg = a.pcg; const uint16_t* cw = a.pcw; float* R = a.R; float4 k[2], x[2], y[2], c[2], v[4][2]; uint4 w[2][2];
 #pragma unroll
     for (int e = 0; e < 2; ++e) { k[e] = ld<float4>(ky, o + 4096 * e); x[e] = ld<float4>(gk, wo + 4096 * e); y[e] = ld<float4>(gq, wo + 4096 * e); c[e] = ld<float4>(gc, wo + 4096 * e); w[e][0] = ld<uint4>(cw, cp + 8192 * e); w[e][1] = ld<uint4>(cw, cp + 8192 * e, 16);
@@ -729,7 +730,9 @@ LP_FN int gemv_qz(LP_SIG) {
     // Of two groups on a WGP the one launched first gets the arithmetic units first: at wide windows its rows take 20 us, the other's 31.  Jobs 1-19 are the older groups' (fixed crews): more rows for them, so that both end together.
     constexpr int AS[9] = {0, 26, 28, 30, 32, 33, 34, 35, 36}, AO = AS[T], AY = ((4096 - 76 * AO) * 1024 + 79) / 80; auto at = [](int t) { return t < 76 ? t * AO : 76 * AO + (((t - 76) * AY) >> 10); };
     constexpr int F = LP_FQ, U = RU(F), N1 = 8192, N2 = 4096, RR = 80; constexpr u32 bb = BB(F), rb = 8 * bb;   // 6144 steps over 160 teams: 38.4 each; without z 4096 over 156: 26.3
-    const int slab = wave & 1, grp = wave >> 1, team = job * 4 + grp, sub = lane & 7, sb = slab * 4 + (lane >> 3), q0 = rfl(off ? at(team) : div5(team * (384 / U))), q1_ = rfl(off ? at(team + 1) : div5((team + 1) * (384 / U))); const uint8_t *w1 = a.wqkv, *w2 = a.wz;
+    const int slab = wave & 1, grp = wave >> 1, team = job * 4 + grp, sub = lane & 7, sb = slab * 4 + (lane >> 3);
+    const u32 ng = run.ng;
+    const int q0 = rfl(off ? at(team) : (int) (((u32) team * (3072u / U)) / ng)), q1_ = rfl(off ? at(team + 1) : (int) (((u32) (team + 1) * (3072u / U)) / ng)); const uint8_t *w1 = a.wqkv, *w2 = a.wz;
     auto rows = [&](int q, Raw* raw) { const bool z = q * U >= N1; const uint8_t* w = z ? w2 : w1; const u32 o = (u32) (q * U - (z ? N1 : 0)) * rb + sb * bb; raw[0] = get<F>(w, o, sub); raw[1] = get<F>(w, o, sub, rb); if constexpr (U == 4) { raw[2] = get<F>(w, o + 2 * rb, sub); raw[3] = get<F>(w, o + 2 * rb, sub, rb); } };
     Raw raw[U]; rows(q0, raw);
     LP_GATE
@@ -745,7 +748,9 @@ LP_FN int gemv_qz(LP_SIG) {
 LP_FN int gemv_8(LP_SIG) {
     LP_PRO const bool out = p == P_OUT; const u32 job = job0;
     constexpr int F = LP_FO, U = RU(F), RR = 32; constexpr u32 bb = BB(F);
-    const int slab = out ? wave & 3 : wave & 1, grp = wave >> 2, team = job * 2 + grp, sub = lane & 7, sb = slab * 4 + (lane >> 3), q0 = rfl(out ? div5(team * (128 / U)) : (job * 64 + grp * 32) / U), q1_ = rfl(out ? div5((team + 1) * (128 / U)) : q0 + 32 / U);
+    const int slab = out ? wave & 3 : wave & 1, grp = wave >> 2, team = job * 2 + grp, sub = lane & 7, sb = slab * 4 + (lane >> 3);
+    const u32 ng = run.ng;
+    const int q0 = rfl(out ? (int) (((u32) team * (1024u / U)) / ng) : (job * 64 + grp * 32) / U), q1_ = rfl(out ? (int) (((u32) (team + 1) * (1024u / U)) / ng) : q0 + 32 / U);
     const u32 rb = out ? 16 * bb : 8 * bb; const uint8_t* w = out ? a.wout : (wave & 2) ? a.shu : a.shg; auto rows = [&](int q, Raw* raw) { const u32 o = (u32) (q * U) * rb + sb * bb;
 #pragma unroll
         for (int u = 0; u < U; ++u) raw[u] = get<F>(w, o + u * rb, sub); };
@@ -1360,7 +1365,7 @@ LP_FN int gu_job(LP_SIG) {
     if (nj_ >= J) nj_ = 0x7fffffff;   // nothing left: straight on to the down rows
     LP_LEFT return -1;
 }
-// ---- 64 output dims of every expert (shared Q8_0, routed Q4_K), weighted and summed by token
+// ---- 64 output dims of every expert (shared Q8_0, routed Q4_K/Q5_K/Q6_K), weighted and summed by token
 LP_FN int down(LP_SIG) {
     LP_PRO const int job = job0;
     constexpr int U = 4; const int sub = lane & 7, sb = (lane >> 3) & 1, hi = lane >> 4, row = job * 64 + wave * 8 + hi, dim = wave * 8 + 2 * (lane & 3) + hi; const bool wr = (lane & 12) == 0; float v[U]; F8 ac;
@@ -1436,7 +1441,7 @@ LP_FN int helpers(LP_SIG) {
 }
 // 256 dims of the helpers' rows, weighted and summed by token: PCIe reads, so they run beside the down rows
 LP_FN int helped(LP_SIG) {
-    LP_PRO const u32 job = job0 - 32, d = (wave & 3) * 64 + lane * 2;
+    LP_PRO const u32 job = job0 - 32u, d = (wave & 3) * 64 + lane * 2;
     if (!a.fpeer && !a.fcpu) { LP_GATE return -1; }
     if (a.loc) {   // a row a token, every read in flight at once
         if (rfl(s_) & CREW) answered(run, a, tid, lds_); else LP_GATE
@@ -1500,10 +1505,11 @@ template <int T> __device__ __forceinline__ void prog_body(KRun* run, float* lds
     auto claim = [&](int s) { int j = 0; if (tid == 0) j = (int) __hip_atomic_fetch_add(&ctl[s].next, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); return j; };
     auto cast = [&](int v) { if (tid == 0) sd[1] = v; lbar(); v = rfl(sd[1]); lbar(); return v; };
     // Every group here within 0.3 ms: then the two reads of a layer run by fixed crews, without claims, and nobody looks for orphans.  Groups g and g + 20 share a WGP; 8 groups (a WGP of each shader array) norm, ring and send, 32 do the rows.
-    int all = 0; if (KF(LP_FH) && r.crew && ((KA*) r.tab)[s0 >> 5].loc) {
+    const u32 ng = r.ng;
+    int all = 0; if (KF(LP_FH) && r.crew && ng == 40u && ((KA*) r.tab)[s0 >> 5].loc) {
         if (tid == 0) { u32* w = &ctl[s0].pad[0]; (void) __hip_atomic_fetch_add(w, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); const unsigned long long t0 = rtc();
 #pragma nounroll
-            for (;;) { u32 v = __hip_atomic_load(w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); if ((v & 0xffffu) >= (u32) NG || (v >> 16)) { all = v == (u32) NG; break; }
+            for (;;) { u32 v = __hip_atomic_load(w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); if ((v & 0xffffu) >= 40u || (v >> 16)) { all = v == 40u; break; }
                 if (rtc() - t0 > 30000ull) (void) __hip_atomic_compare_exchange_strong(w, &v, v | 0x10000u, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
             if (gi == 0) r.err[all ? 4 : 5] += 1; }
         all = cast(all); }
@@ -1515,11 +1521,11 @@ template <int T> __device__ __forceinline__ void prog_body(KRun* run, float* lds
     if (s0 == 0 && ((KA*) r.tab)[0].pk) {   // the n-gram block's rows
         int j = crew ? gi : cast(claim(P_PL));
 #pragma nounroll
-        while (j < NG) { (void) rfl(ple_rows<T>(tid, P_PL, j, run, l3)); tell(r, P_PL, j, tid, l3); j = crew ? NG : cast(claim(P_PL)); } }
+        while (j < PLJ) { (void) rfl(ple_rows<T>(tid, P_PL, j, run, l3)); tell(r, P_PL, j, tid, l3); j = crew ? PLJ : cast(claim(P_PL)); } }
     const bool lng = r.step && sld4(r.step + (T - 1) * 4).y > SELW; int s = s0, job = crew ? rk : cast(claim(s)), held = -1, rs = -1, rj = 0, rh = -1;
 #pragma nounroll
     for (;;) {
-        const int p = s & 31, L = s - p, Jp = Jst<T>(p), dyn0 = L + (((KA*) r.tab)[s >> 5].qsa ? P_QA : P_QZ), after = s + (p == P_BELL || p == P_RT ? 2 : p == P_DN && s + 1 != s1 ? NP - P_DN : p == P_REC ? P_OUT - P_REC : (p == P_QP && !lng) || (p == P_U0 && ((KA*) r.tab)[s >> 5].qsa) ? 3 : 1); int c = -3;   // the group that rings waits for the answer, the others compute
+        const int p = s & 31, L = s - p, Jp = Jst<T>(p, ng), dyn0 = L + (((KA*) r.tab)[s >> 5].qsa ? P_QA : P_QZ), after = s + (p == P_BELL || p == P_RT ? 2 : p == P_DN && s + 1 != s1 ? NP - P_DN : p == P_REC ? P_OUT - P_REC : (p == P_QP && !lng) || (p == P_U0 && ((KA*) r.tab)[s >> 5].qsa) ? 3 : 1); int c = -3;   // the group that rings waits for the answer, the others compute
         if (crew && rk > 7 && (p == P_N0 || p == P_N1)) {   // the rows' crew: the whole read in one call
             const bool end = L + P_U0 == s1 && p == P_N0, qz = p == P_N0 && !((KA*) r.tab)[s >> 5].qsa; const int nx = end || qz ? 0 : claim(p == P_N1 ? L + P_GU : dyn0);
             c = rfl(crew_d<T>(tid, s | (s == s0 ? OPEN : 0) | CREW, rk - 8, run, l3)); if (c != -1) return;
@@ -1549,7 +1555,7 @@ template <int T> __device__ __forceinline__ void prog_body(KRun* run, float* lds
             if (ahead) held = cast(nx); if (inj && !crew && rs < 0 && c == -1 && s != s1) held = 0x7fffffff; if (mu && rs < 0 && c == -1) { held = rfl(*(volatile int*) (sd + NXT)); lbar(); }
             if (c == -2) return;
             if (c >= 0) {   // an orphan: run it, then come back
-                const uint4 v = sld4(ctl + c); const int j = cast(claim(c)), J = v.z ? (int) v.z : Jst<T>(c & 31);
+                const uint4 v = sld4(ctl + c); const int j = cast(claim(c)), J = v.z ? (int) v.z : Jst<T>(c & 31, ng);
                 if (j < J) { rs = s; rj = job; rh = held; s = c; job = j; held = 0x7fffffff; }
                 continue;
             }
@@ -1569,7 +1575,7 @@ template <int T> __device__ __forceinline__ void prog_body(KRun* run, float* lds
         if (s != s1) s = p == P_U1 && c == -3 ? s + 2 : p == P_BELL && c != -1 ? s - 1 : p == P_BELL && job == 0 ? s + 1 : after;   // a group without an up job takes a bell job if there is one, then the router's
         else held = -1;
         job = held < 0 ? cast(claim(s)) : held; held = -1;
-        if (s == s1 && job >= Jst<T>(s & 31)) return;
+        if (s == s1 && job >= Jst<T>(s & 31, ng)) return;
     }
 }
 template <int T> __global__ void __launch_bounds__(256) __attribute__((minsize)) prog_kernel(Run) {   // one kernel a width (all eight in one lose 2-4%: the compiler keeps too little of the main loop in registers).  A window launched before its tokens are known launches all of them, and those of the other widths leave at once
@@ -1598,7 +1604,7 @@ inline void fold_all(const Args* tab, int layers, int* lgp, hipStream_t s) { fol
 inline void log_keep(int* lgp, const int* keep, hipStream_t s) { log_count<<<1, 1, 0, s>>>(lgp, keep); }   // a window kept *keep of its tokens
 __global__ void zero_ctl(u32* p, int n) { const u32 now = (u32) rtc(); for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) { reinterpret_cast<uint4*>(p)[i * 4] = make_uint4(0, i == P_STOP ? now : 0u, 0, 0); } }   // a Ctl's first 16 bytes
 inline void launch(const Run& r, hipStream_t s) {
-#define LP_C(t) if (r.T == t || r.T == 0) prog_kernel<t><<<NG, 256, 0, s>>>(r);
+#define LP_C(t) if (r.T == t || r.T == 0) prog_kernel<t><<<r.ng, 256, 0, s>>>(r);
     LP_C(1) LP_C(2) LP_C(3) LP_C(4) LP_C(5) LP_C(6) LP_C(7) LP_C(8)
 #undef LP_C
 }

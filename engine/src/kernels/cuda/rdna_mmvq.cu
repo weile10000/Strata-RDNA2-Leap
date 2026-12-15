@@ -658,6 +658,30 @@ namespace { constexpr int kTabs = 40, kTabL = 64; struct Prog2Ws { side::lp2::Se
 bool rdna_prog2_on() { return side::on(128) && rdna_prog_ready(); }
 static uint32_t prog2_pfw() { static const uint32_t w = [] { const char* e = std::getenv("STRATA_PF_WAVES"); const int v = e ? std::atoi(e) : 1; return (uint32_t) (v < 1 ? 1 : v > side::lp2::PFW ? side::lp2::PFW : v); }(); return w; }
 static int prog2_look() { static const int mb = [] { const char* e = std::getenv("STRATA_PF"); return e ? std::atoi(e) : 0; }(); return mb; }
+static uint32_t prog2_ng(int d = -1, int* out_mp = nullptr, int* out_cu = nullptr) {
+    static const struct NgInfo { uint32_t ng; int mp, cu; } info = [&] {
+        int dev = d;
+        if (dev < 0) (void) cudaGetDevice(&dev);
+        int mp = 20, cu = 40;
+        cudaDeviceProp prop{};
+        if (dev >= 0 && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.multiProcessorCount > 0) {
+            mp = prop.multiProcessorCount;
+            // RDNA2 (gfx10xx, major == 10) reports WGP count in multiProcessorCount (2 CUs per WGP).
+            cu = (prop.major == 10) ? mp * 2 : mp;
+        }
+        // Tier selection by physical CU count (RX 6700 XT 40 CU -> 40; RX 6800 60 CU / RX 6800 XT 72 CU -> 60; RX 6900/6950 XT 80 CU -> 72).
+        // On 72-CU RX 6800 XT, NG=60 beats NG=72 (+2.4 tok/s on Protocol C) by dividing P_QA=120 into 2 exact waves and leaving 12 WGP-halves uncontended.
+        uint32_t def_ng = cu <= 40 ? 40u : (cu <= 76 ? 60u : 72u);
+        const char* e = std::getenv("STRATA_NG");
+        uint32_t ng = (e && e[0]) ? (uint32_t) std::atoi(e) : def_ng;
+        if (ng < 40u) ng = 40u;
+        if (ng > 80u) ng = 80u;
+        return NgInfo{ng, mp, cu};
+    }();
+    if (out_mp) *out_mp = info.mp;
+    if (out_cu) *out_cu = info.cu;
+    return info.ng;
+}
 static size_t prog2_rows8(int l) { return (size_t) l * 257 + (size_t) (l / 4) * 640; }
 static void prog2_init(int d) {
     using namespace side::lp2; Prog2Ws& w = g_prog2[d]; if (!side::on(128) || w.tab != nullptr) return;
@@ -673,7 +697,15 @@ static void prog2_init(int d) {
     w.scores = (float*) q[12]; w.part = (float*) q[13]; w.pm = (float*) q[14]; w.pl = (float*) q[15]; w.sel = (uint32_t*) q[16]; w.inv = (uint32_t*) q[17];
     w.ctl = (Ctl*) q[1]; w.err = (uint32_t*) q[2]; w.logits = (float*) q[3]; w.sg = (float*) q[4]; w.w = (float*) q[5]; w.acc = (float*) q[6]; w.hs = (float*) q[7]; w.rec = (uint4*) q[8]; w.hq = (side::Q81*) q[9]; w.hqs = (side::Q81*) q[10]; w.hl = (uint2*) q[11]; w.tab = (Args*) q[0];
     if (prog2_look() > 0 && (cudaMalloc((void**) &w.seg, 1024 * sizeof(Seg)) != cudaSuccess || cudaMemset(w.seg, 0, 1024 * sizeof(Seg)) != cudaSuccess)) w.seg = nullptr;
-    std::fprintf(stderr, "strata side: GPU %d: whole layers run as resident programs (STRATA_SIDE & 128, single-card Q8_0+mixed-MoE)\n", d);
+#ifdef LP_PROF
+    if (const char* pe = std::getenv("STRATA_LP_PROF"); pe && pe[0] == '1') {
+        const size_t pb = (size_t) 40 * NP * PRJ * 2 * sizeof(unsigned long long);
+        if (cudaMalloc((void**) &w.prof, pb) == cudaSuccess) cudaMemset(w.prof, 0, pb);
+        else w.prof = nullptr;
+    }
+#endif
+    int mp = 0, cu = 0; const uint32_t ng = prog2_ng(d, &mp, &cu);
+    std::fprintf(stderr, "strata side: GPU %d: whole layers run as resident programs (STRATA_SIDE & 128, single-card Q8_0+mixed-MoE, NG=%u, %d WGP / %d CU)\n", d, ng, mp, cu);
 }
 void rdna_prog2_formats(int* f) { f[0] = LP_FQ; f[1] = LP_FO; f[2] = LP_FP; f[3] = LP_FD; f[4] = LP_FH; }
 int rdna_prog2_begin(void* stream) {
@@ -699,10 +731,82 @@ void rdna_prog2_layer(int tab, const LayerProg& p, const LayerFfn& f, const Laye
 unsigned rdna_prog2_error() {
     int d = 0; unsigned e[6] = {}; if (!side::on(128) || cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64 || !g_prog2[d].err) return 0;
     cudaMemcpy(e, g_prog2[d].err, sizeof e, cudaMemcpyDeviceToHost);
-    if (e[0]) cudaMemset(g_prog2[d].err, 0, 4); return e[0];
+    if (e[0]) cudaMemset(g_prog2[d].err, 0, 4);
+#ifdef LP_PROF
+    if (g_prog2[d].prof) {
+        using namespace side::lp2;
+        static int win_cnt = 0;
+        static double sum_span_us[P_COUNT] = {}, sum_wg_us[P_COUNT] = {}, sum_jobs[P_COUNT] = {}, sum_tot_us = 0.0;
+        static int sample_wins = 0, phase_layers[P_COUNT] = {};
+        ++win_cnt;
+        if (win_cnt >= 6) {
+            constexpr size_t N = (size_t) 40 * NP * PRJ * 2;
+            static std::vector<unsigned long long> hp(N);
+            if (cudaMemcpy(hp.data(), g_prog2[d].prof, N * sizeof(unsigned long long), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                unsigned long long wmin = ~0ull, wmax = 0;
+                double w_span[P_COUNT] = {}, w_wg[P_COUNT] = {}, w_jobs[P_COUNT] = {};
+                int w_ly[P_COUNT] = {};
+                for (int l = 0; l < 40; ++l) {
+                    for (int p = 0; p < P_COUNT; ++p) {
+                        const size_t base = ((size_t) (l * NP + p) * PRJ) * 2;
+                        unsigned long long pmin = ~0ull, pmax = 0, pwg = 0;
+                        int jobs = 0;
+                        for (int j = 0; j < 200; ++j) {
+                            const unsigned long long t0 = hp[base + j * 2], t1 = hp[base + j * 2 + 1];
+                            if (t0 && t1 && t1 >= t0) {
+                                if (t0 < pmin) pmin = t0;
+                                if (t1 > pmax) pmax = t1;
+                                pwg += (t1 - t0);
+                                ++jobs;
+                            }
+                        }
+                        if (jobs > 0) {
+                            w_span[p] += (double) (pmax - pmin) * 0.01;
+                            w_wg[p] += (double) pwg * 0.01;
+                            w_jobs[p] += (double) jobs;
+                            w_ly[p] += 1;
+                            if (pmin < wmin) wmin = pmin;
+                            if (pmax > wmax) wmax = pmax;
+                        }
+                    }
+                }
+                if (wmax > wmin) {
+                    ++sample_wins;
+                    sum_tot_us += (double) (wmax - wmin) * 0.01;
+                    for (int p = 0; p < P_COUNT; ++p) {
+                        sum_span_us[p] += w_span[p];
+                        sum_wg_us[p] += w_wg[p];
+                        sum_jobs[p] += w_jobs[p];
+                        if (w_ly[p] > phase_layers[p]) phase_layers[p] = w_ly[p];
+                    }
+                    if (sample_wins == 10 || sample_wins == 25 || sample_wins == 50) {
+                        static const char* kNames[P_COUNT] = {"P_N0","P_D0","P_U0","P_QZ","P_REC","P_QA","P_QP","P_QS","P_QT","P_QR","P_AT","P_MG","P_OUT","P_N1","P_D1","P_U1","P_RT","P_BELL","P_GU","P_WAIT","P_DN","P_CB"};
+                        std::fprintf(stderr, "LP_PROF summary (NG=%u, wins=%d, avg_prog_wall=%.1f us):\n", prog2_ng(d), sample_wins, sum_tot_us / sample_wins);
+                        std::fprintf(stderr, "  %-6s %4s %8s %9s %8s %7s\n", "PHASE", "LYR", "WALL_us", "WG_SUM_us", "AVG_J", "EFF_WG");
+                        double tot_span = 0;
+                        for (int p = 0; p < P_COUNT; ++p) tot_span += sum_span_us[p] / sample_wins;
+                        for (int p = 0; p < P_COUNT; ++p) {
+                            if (phase_layers[p] == 0) continue;
+                            const double sp = sum_span_us[p] / sample_wins;
+                            const double wg = sum_wg_us[p] / sample_wins;
+                            const double jb = sum_jobs[p] / (sample_wins * phase_layers[p]);
+                            const double eff = sp > 0 ? wg / sp : 0.0;
+                            std::fprintf(stderr, "  %-6s %4d %8.1f %9.1f %8.1f %7.1f (%.1f%%)\n", kNames[p], phase_layers[p], sp, wg, jb, eff, tot_span > 0 ? 100.0 * sp / tot_span : 0.0);
+                        }
+                        std::fprintf(stderr, "  %-6s %4s %8.1f\n", "SUM", "", tot_span);
+                    }
+                }
+            }
+        }
+    }
+#endif
+    return e[0];
 }
 void rdna_prog2_run(int tab, int T, int s0, int s1, bool commit, const int32_t* step, void* stream) {
-    int d = 0; cudaGetDevice(&d); const Prog2Ws& w = g_prog2[d]; side::lp2::Run r{}; r.tab = w.tab + (size_t) tab * kTabL; r.ctl = w.ctl; r.err = w.err; r.step = step; r.s0 = s0; r.s1 = s1; r.commit = commit; r.prof = w.prof; r.seg = w.seg; r.pfw = prog2_pfw(); r.look = (uint32_t) ((size_t) prog2_look() * 256 / (side::lp2::NG * r.pfw));
+    int d = 0; cudaGetDevice(&d); const Prog2Ws& w = g_prog2[d]; const uint32_t ng = prog2_ng(d); side::lp2::Run r{}; r.tab = w.tab + (size_t) tab * kTabL; r.ctl = w.ctl; r.err = w.err; r.step = step; r.s0 = s0; r.s1 = s1; r.commit = commit; r.prof = w.prof; r.seg = w.seg; r.pfw = prog2_pfw(); r.ng = ng; r.look = (uint32_t) ((size_t) prog2_look() * 256 / (ng * r.pfw));
+#ifdef LP_PROF
+    if (w.prof) cudaMemsetAsync(w.prof, 0, (size_t) 40 * side::lp2::NP * side::lp2::PRJ * 2 * sizeof(unsigned long long), (cudaStream_t) stream);
+#endif
     static const uint32_t near_ = [] { const char* e = std::getenv("STRATA_PF_NEAR"); return e ? (uint32_t) std::atoi(e) : 0u; }(), mask = [] { const char* e = std::getenv("STRATA_PF_MASK"); return e ? (uint32_t) std::strtoul(e, nullptr, 0) : ~0u; }(); r.near = near_; r.pfm = mask; r.crew = 0u; static const uint32_t deep_ = [] { const char* e = std::getenv("STRATA_PF_DEEP"); return e ? (uint32_t) std::atoi(e) : 0u; }(); r.deep = deep_;
     r.T = T; r.any = nullptr; side::lp2::launch(r, (cudaStream_t) stream);
 }
@@ -714,7 +818,7 @@ void rdna_tail_commit(const float* raw, long long stride, const int32_t* keep, c
 void rdna_prog2_keep(const int32_t* keep, void* stream) { int d = 0; cudaGetDevice(&d); side::lp2::log_keep(g_prog2[d].lgp, keep, (cudaStream_t) stream); }
 void rdna_prog2_fold(void* stream) { int d = 0; cudaGetDevice(&d); const Prog2Ws& w = g_prog2[d]; if (w.tab != nullptr && w.used > 0) side::lp2::fold_all(w.tab, 40, w.lgp, (cudaStream_t) stream); }
 static void prog2_segs(Prog2Ws& w, std::vector<side::lp2::Args>& h) {
-    using namespace side::lp2; std::vector<Seg> v; uint32_t at = 0; const uint32_t S = NG * prog2_pfw(); auto add = [&](const void* p, size_t n) { if (p) { v.push_back({(unsigned long long) p, at, (uint32_t) n}); at += (uint32_t) ((n + 4095) / 4096); } };
+    using namespace side::lp2; std::vector<Seg> v; uint32_t at = 0; const uint32_t S = prog2_ng() * prog2_pfw(); auto add = [&](const void* p, size_t n) { if (p) { v.push_back({(unsigned long long) p, at, (uint32_t) n}); at += (uint32_t) ((n + 4095) / 4096); } };
     for (int l = 0; l < 40; ++l) { Args& a = h[(size_t) l]; if (!a.hc[0].down) return; a.sg0 = (int) v.size(); uint32_t* q = a.pfs; constexpr size_t M2 = (size_t) 2 << 20, K256 = (size_t) 256 << 10, HB = M2, R8 = 8 * BB(LP_FO), RP = 8 * BB(LP_FP), R5 = 8 * BB(LP_FQ);
         auto hc = [&](int k, int n, int dn, int up) { q[n] = at / S; add(a.hc[k].down, HB); add(a.hc[k].sd, K256); add(a.hc[k].inj, 65536); q[dn] = at / S; add(a.hc[k].up, HB); add(a.hc[k].su, K256); q[up] = at / S; };
         hc(0, P_N0, P_D0, P_U0);
