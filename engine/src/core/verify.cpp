@@ -2534,8 +2534,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool use_mk = g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
                                     next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
 #endif
-                                    tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8;
+                                    tb == 0 && n >= 1 && n <= 8 &&
+                                    (wqkv->native_type == 8 || wqkv->native_type == 12 || wqkv->native_type == 13 ||
+                                     wqkv->native_type == 14 || wqkv->native_type == 23) &&
+                                    (wg->native_type == 8 || wg->native_type == 12 || wg->native_type == 13 ||
+                                     wg->native_type == 14 || wg->native_type == 23) && wout->native_type == 8;
                 if (use_mk) {
                     mk_in_graph_ = true;
                     strata::kernels::MkGdnArgs mka;
@@ -2545,6 +2548,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     mka.dt = (const float*) wdt->data; mka.ssm_a = (const float*) wsa->data; mka.gate = gate; mka.beta = beta;
                     mka.state = state; mka.gamma = (const float*) wnm->data; mka.y = y_; mka.yq = xq_; mka.bo = bo_;
                     mka.n_embd = (int) N; mka.conv_channels = (int) C; mka.value_dim = (int) ZV; mka.h_k = (int) HK; mka.h_v = (int) HV;
+                    mka.type_qkv = (int) wqkv->native_type; mka.type_z = (int) wg->native_type; mka.type_out = (int) wout->native_type;
                     mka.eps = EPS; mka.counters = mk_counters_; mka.stall = m_mk_stall_;
                     if (q8_attn) mka.diag |= 32;
                     strata::kernels::mk_gdn_dense(mka, n, cs);

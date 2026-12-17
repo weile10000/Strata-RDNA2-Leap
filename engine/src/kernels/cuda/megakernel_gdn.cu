@@ -169,6 +169,267 @@ __device__ __forceinline__ void gemv_q80_body(const Q80Block* __restrict__ w, co
     }
 }
 
+// ---- Q4_K / Q6_K weight GEMV: FN's GDN dense projections are Q6_K (qkv) / Q4_K (z) / Q8_0 (out) ----
+constexpr int MK_QK = 256;
+struct Q4KBlock { half2 dm; uint8_t scales[12]; uint8_t qs[128]; };
+struct Q6KBlock { uint8_t ql[128]; uint8_t qh[64]; int8_t scales[16]; half d; };
+static_assert(sizeof(Q4KBlock) == 144 && sizeof(Q6KBlock) == 210, "ggml K-quant block layouts");
+
+// The exact expressions native_mmvq.cu uses for these formats (same integer/float order -> bitwise).
+__device__ __forceinline__ float mk_q4_q8_dot_impl(const int* __restrict__ v, const int* __restrict__ u,
+                                                   const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m,
+                                                   const half2& dm4, const float* __restrict__ d8) {
+    float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int v0i = (v[0] >> (4 * i)) & 0x0f0f0f0f;
+        const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
+        const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
+        const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1], STRATA_DP4A(0x01010101, u[2 * i], 0));
+        sumf_d += d8[i] * (dot1 * sc[i]);
+        sumf_m += d8[i] * (dot2 * m[i]);
+    }
+    const float2 dm4f = __half22float2(dm4);
+    return dm4f.x * sumf_d - dm4f.y * sumf_m;
+}
+__device__ __forceinline__ float mk_q6_q8_dot_sc(int vl, int vh, const int* __restrict__ u, int sc0, int sc1, float d,
+                                                 const float* __restrict__ d8) {
+    float sumf = 0.0f;
+    const int scs[2] = {sc0, sc1};
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int sc = scs[i];
+        const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = __vsubss4(vil | vih, 0x20202020);
+        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+    }
+    return d * sumf;
+}
+
+struct Q4KTraits {
+    using Block = Q4KBlock;
+    static constexpr int DIV = 256, T = 16, KBY = 8, BPI = 8;
+    __device__ static int kqs(int tid) { return 2 * (tid % 16); }
+    struct W { int v[2]; uint16_t aux[2]; half2 dm; int bq8_offset; };
+    __device__ static W load(const Block* __restrict__ bq4, int iqs) {
+        W r;
+        r.bq8_offset = 2 * ((iqs / 2) / 4);
+        const int* ql = reinterpret_cast<const int*>(bq4->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
+        r.v[0] = ql[0];
+        r.v[1] = ql[4];
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq4->scales);
+        const int j = r.bq8_offset / 2;
+        const int jm = j & 1;
+        const uint32_t s0 = scales[jm];
+        const uint32_t s2 = scales[jm + 2];
+        const uint32_t s4 = scales[jm + 4];
+        const uint32_t hi = uint32_t(-int32_t(j >= 2));
+        r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        r.dm = bq4->dm;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
+        int u[4];
+        float d8[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Q81Block* bq8i = bq8 + r.bq8_offset + i;
+            d8[i] = __low2float(bq8i->ds);
+            const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+            u[2 * i] = q8[0];
+            u[2 * i + 1] = q8[4];
+        }
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
+        return mk_q4_q8_dot_impl(r.v, u, sc, sc + 2, r.dm, d8);
+    }
+};
+struct Q6KTraits {
+    using Block = Q6KBlock;
+    static constexpr int DIV = 256, T = 32, KBY = 8, BPI = 4;
+    __device__ static int kqs(int tid) { return tid % 32; }
+    struct W { int vl, vh, sc0, sc1; float d; int bq8_offset; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+        r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+        const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+        const int vh_shift = 2 * ((iqs % 16) / 8);
+        r.vl = load_int_b2(w->ql, iqs);
+        r.vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+        r.sc0 = w->scales[scale_offset];
+        r.sc1 = w->scales[scale_offset + 4];
+        r.d = w->d;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        int u[2];
+        float d8[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + 2 * i].qs)[iqs % 8];
+            d8[i] = __low2float(x[r.bq8_offset + 2 * i].ds);
+        }
+        return mk_q6_q8_dot_sc(r.vl, r.vh, u, r.sc0, r.sc1, r.d, d8);
+    }
+};
+
+// ---- Q5_K / IQ4_XS weight GEMV: the rest of FN's per-layer mixed dense types ----
+struct Q5KBlock { half2 dm; uint8_t scales[12]; uint8_t qh[32]; uint8_t qs[128]; };
+struct IQ4XSBlock { half d; uint16_t scales_h; uint8_t scales_l[4]; uint8_t qs[128]; };
+static_assert(sizeof(Q5KBlock) == 176 && sizeof(IQ4XSBlock) == 136, "ggml K-quant block layouts");
+
+__device__ __align__(4) int8_t mk_iq4nl_values[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+__device__ __forceinline__ int2 mk_iq4_table_lookup(int q4) {
+#if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
+    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(mk_iq4nl_values);
+    const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
+    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
+    return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
+                     (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
+#else
+    (void) q4;
+    return make_int2(0, 0);
+#endif
+}
+
+__device__ __forceinline__ float mk_q5_q8_dot_impl(
+    const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
+    const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m, const half2& dm5,
+    const float* __restrict__ d8) {
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int vl0i = (vl[0] >> (4 * i)) & 0x0f0f0f0f;
+        const int vl1i = (vl[1] >> (4 * i)) & 0x0f0f0f0f;
+        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+        const int v0i = vl0i | vh0i;
+        const int v1i = vl1i | vh1i;
+        const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
+        const int dot2 = STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
+        sumf_d += d8[i] * (dot1 * sc[i]);
+        sumf_m += d8[i] * (dot2 * m[i]);
+    }
+    const float2 dm5f = __half22float2(dm5);
+    return dm5f.x * sumf_d - dm5f.y * sumf_m;
+}
+
+struct Q5KTraits {
+    using Block = Q5KBlock;
+    static constexpr int DIV = 256, T = 16, KBY = 8, BPI = 8;
+    __device__ static int kqs(int tid) { return 2 * (tid % 16); }
+    struct W { int vl[2], vh[2]; uint16_t aux[2]; half2 dm; int bq8_offset; };
+    __device__ static W load(const Block* __restrict__ bq5, int iqs) {
+        W r;
+        r.bq8_offset = 2 * ((iqs / 2) / 4);
+        const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
+        const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * ((iqs / 2) % 4));
+        r.vl[0] = ql[0]; r.vl[1] = ql[4];
+        r.vh[0] = qh[0] >> r.bq8_offset; r.vh[1] = qh[4] >> r.bq8_offset;
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
+        const int j = r.bq8_offset / 2;
+        const int jm = j & 1;
+        const uint32_t s0 = scales[jm], s2 = scales[jm + 2], s4 = scales[jm + 4];
+        const uint32_t hi = uint32_t(-int32_t(j >= 2));
+        r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        r.dm = bq5->dm;
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
+        int u[4];
+        float d8[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Q81Block* bq8i = bq8 + r.bq8_offset + i;
+            d8[i] = __low2float(bq8i->ds);
+            const int* q8 = reinterpret_cast<const int*>(bq8i->qs) + ((iqs / 2) % 4);
+            u[2 * i] = q8[0]; u[2 * i + 1] = q8[4];
+        }
+        const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
+        return mk_q5_q8_dot_impl(r.vl, r.vh, u, sc, sc + 2, r.dm, d8);
+    }
+};
+struct IQ4XSTraits {
+    using Block = IQ4XSBlock;
+    static constexpr int DIV = 256, T = 8, KBY = 8, BPI = 16;
+    __device__ static int kqs(int tid) { return 4 * (tid % 8); }
+    struct W { int2 v[4]; int ls; float dw; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) r.v[j] = mk_iq4_table_lookup(reinterpret_cast<const int*>(w->qs)[iqs + j]);
+        r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
+        r.dw = __half2float(w->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int u0 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j];
+            const int u1 = reinterpret_cast<const int*>(x[iqs / 4].qs)[j + 4];
+            sumi = STRATA_DP4A(r.v[j].x, u0, sumi);
+            sumi = STRATA_DP4A(r.v[j].y, u1, sumi);
+        }
+        sumi *= r.ls - 32;
+        const float d = r.dw * __low2float(x[iqs / 4].ds);
+        return d * sumi;
+    }
+};
+
+template <class F, int NCOLS, bool MAP = false>
+__device__ __forceinline__ void gemv_kk_body(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                             float* __restrict__ y, int n_in, int n_out, int vb, int vtid,
+                                             const MkMat* __restrict__ mm = nullptr) {
+    (void) mm;   // the verify path's MkMat is the plain pitch-0 layout (no alias map)
+    const int lane = vtid & 31;
+    const int row = vb * 8 + vtid / 32;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    float tmp[NCOLS][WARPS] = {};
+#pragma unroll
+    for (int g = 0; g < WARPS; ++g) {
+        const int tid = lane + g * WARP;
+        const int kqs = F::kqs(tid);
+        for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += F::BPI) {
+            const typename F::W wv = F::load(w + std::size_t(row) * blocks_per_row + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j)
+                tmp[j][g] += F::apply(wv, x + std::size_t(j) * x_stride + kbx * F::KBY, kqs);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float v = tmp[j][0];
+#pragma unroll
+        for (int g = 1; g < WARPS; ++g) v += tmp[j][g];
+        v = warp_sum(v);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = v;
+    }
+}
+
+template <int NCOLS, bool MAP = false>
+__device__ __forceinline__ void gemv_type_dispatch(const void* w, int type, const Q81Block* x, float* y, int n_in,
+                                                   int n_out, int vb, int vtid, int xs_zero, const MkMat* mm) {
+    switch (type) {
+        case 14: gemv_kk_body<Q6KTraits, NCOLS, MAP>((const Q6KBlock*) w, x, y, n_in, n_out, vb, vtid, mm); break;
+        case 12: gemv_kk_body<Q4KTraits, NCOLS, MAP>((const Q4KBlock*) w, x, y, n_in, n_out, vb, vtid, mm); break;
+        case 13: gemv_kk_body<Q5KTraits, NCOLS, MAP>((const Q5KBlock*) w, x, y, n_in, n_out, vb, vtid, mm); break;
+        case 23: gemv_kk_body<IQ4XSTraits, NCOLS, MAP>((const IQ4XSBlock*) w, x, y, n_in, n_out, vb, vtid, mm); break;
+        default: gemv_q80_body<NCOLS, MAP>((const Q80Block*) w, x, y, n_in, n_out, vb, vtid, xs_zero, mm); break;
+    }
+}
+
+
 __device__ __forceinline__ void conv_body(float* part, int bx, int by, const float* hist, const float* __restrict__ qkv,
                                           const float* __restrict__ w, float* __restrict__ h, int C, int qk_heads, float eps,
                                           int vtid) {
@@ -461,11 +722,11 @@ __global__ void __launch_bounds__(TH) mk_gdn_kernel(MkGdnArgs a) {
     if (!(a.diag & 32)) phase_wait(done + 0, n0, a.counters + 15, 0, a.stall, kernel_t0);
     run_phase(a, 1, (a.diag & 8) ? n_qkv : n1, 8, &slot, (a.diag & 4) != 0, [&](int it) {
         if (it < (int) n_qkv) {
-            gemv_q80_body<NCOLS, MAP>((const Q80Block*) a.w_qkv, xq, a.qkv, N, C, it * (TH / 256) + tid / 256, tid % 256,
-                                      a.diag & 16, &a.m_qkv);
+            const int vb = it * (TH / 256) + tid / 256, vt = tid % 256;
+            gemv_type_dispatch<NCOLS, MAP>(a.w_qkv, a.type_qkv, xq, a.qkv, N, C, vb, vt, a.diag & 16, &a.m_qkv);
         } else if (it < (int) (n_qkv + n_z)) {
-            gemv_q80_body<NCOLS, MAP>((const Q80Block*) a.w_z, xq, a.z, N, ZV, (it - (int) n_qkv) * (TH / 256) + tid / 256,
-                                      tid % 256, 0, &a.m_z);
+            const int vb = (it - (int) n_qkv) * (TH / 256) + tid / 256, vt = tid % 256;
+            gemv_type_dispatch<NCOLS, MAP>(a.w_z, a.type_z, xq, a.z, N, ZV, vb, vt, 0, &a.m_z);
         } else {
             ab_body<NCOLS>((it - (int) (n_qkv + n_z)) * (TH / 64) + tid / 64, a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a,
                            a.gate, a.beta, N, HV, tid % 64);

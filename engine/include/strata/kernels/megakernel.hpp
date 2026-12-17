@@ -52,6 +52,9 @@ struct MkGdnArgs {
     int value_dim = 0;
     int h_k = 0;
     int h_v = 0;
+    int type_qkv = 8;                ///< ggml type of w_qkv: 8 Q8_0 (default) or 14 Q6_K
+    int type_z = 8;                  ///< ggml type of w_z: 8 Q8_0 or 12 Q4_K
+    int type_out = 8;                ///< ggml type of w_out: 8 Q8_0 (the out projection stays Q8_0)
     MkMat m_qkv;
     MkMat m_z;
     MkMat m_out;

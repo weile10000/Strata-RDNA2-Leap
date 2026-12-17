@@ -607,6 +607,15 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - 备注：块2 一次 gq 轮 arena FAILED → 作废重试（valid）。
 - 结论：QSA 侧的「gate+quantize 融合」本身不产生可观收益（QSA 只有 12 层，单层量级小）；下一步可以把 convab 式融合扩到 QSA 的别的相邻对（如 norm+rope、kv append）或转 megakernel 的 Q4_K/Q6_K GEMV。
 
+## 0.33 megakernel 补 Q4_K/Q6_K（及 Q5_K/IQ4_XS）GEMV：36/36 GDN 层可用了，但 gfx1030 上更慢（−21%，不启用）
+
+- **为什么先补 Q4_K/Q6_K**：§0.31 发现 `use_mk` 要求 qkv/gate/out 全 Q8_0，而 FN 实际（debug 逐层打印）是 **qkv∈{14 Q6_K,13 Q5_K,12 Q4_K,23 IQ4_XS}、z/gate∈{12,14,23,13}、out=8** 的逐层混杂，只有 7/36 GDN 层是 14/12 组合（l=0,5,9,22,30,36,37）。
+- **代码**（`megakernel_gdn.cu` / `megakernel.hpp` / `verify.cpp`）：加 Q4KBlock/Q6KBlock/Q5KBlock/IQ4XSBlock + 对应的 dot helper（`mk_q4_q8_dot_impl` / `mk_q5_q8_dot_impl` / `mk_q6_q8_dot_sc` / `mk_iq4_table_lookup`+`mk_iq4nl_values`）和 Traits（load/apply，逐字照抄 native_mmvq.cu 的表达式与顺序，所以结果应 bitwise 同）→ 通用 `gemv_kk_body<F,NCOLS>`（与 gemv_q80_body 同分工：每 warp 一行、g=0..3 子组、stride BPI）；`gemv_type_dispatch` 按 type∈{14,12,13,23} 分派，否则 Q8_0。`MkGdnArgs` 加 `type_qkv/type_z/type_out`；verify.cpp `use_mk` 类型条件放宽到 5 种（out 仍 8）。
+- **验证**：64-token 输出与 base **逐字一致**；T4 window graph **2094 → 1842 nodes**，`mk_gdn_kernel` 36 个（之前只 7 个）→ 36/36 GDN 层全走 MK。
+- **384 ABBA**：base 70.32/73.37（中位 **71.85**） vs mk **51.75/61.07（56.41）→ −21.5%**（mtp 4.22–4.30 vs 4.44–4.80，同态）。
+- **相位 profile（VERIFY_PROFILE=1）**：base GDN dense chain（qkv 2.44+conv .12+ab .27+z 1.43+rec .60+outproj 1.46）=**6.31 ms**；mk 全部记在 `qkv gemv` = **9.81 ms**（+3.5ms，+55%），总 T4 39.22→42.82。→ RDNA3/4 调优的 persistent megakernel 在 gfx1030（RDNA2）上不划算，**不启用**（`STRATA_MEGAKERNEL` 仍 opt-in）。
+- 结论：megakernel 的 Q4_K/Q6_K/Q5_K/IQ4_XS GEMV 已实现且正确（这是前置工作），但 megakernel 本身在 RDNA2 上是负的，后续不值得在它上面 tuning。
+
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
