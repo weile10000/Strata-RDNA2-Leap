@@ -557,6 +557,15 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
   - 作废轮：x4 连跑 4 轮后 GPU 进慢态（mtp drafting 44–48 ms、各 compute 相位 ~8×、wait copy 被掩盖）→ 按 QC 作废；重启后健康（mtp 2.96–4.27 ms）。慢态期间 “d8 9.7s vs base 4.2s” 不可引用。
 - **结论**：DENSE_I8 正确性 bug 已修（默认仍关、未写 canonical profile）；**修好后不再有 prefill 收益**，长 prompt T=1247 也略慢。不启用。`STRATA_DENSE_I8_F32O` 保留 opt-in。下一步只剩整层常驻/融合（非专家 18.1 ms/窗的 launch 开销）或换 copy 机制/降低 PCIe 字节（wait copy 占 prefill 47–72%）。
 
+## 0.28 整层常驻/融合前的第一手量：base vs resident 的 T4 相位差 + window graph 节点数
+
+- **目的**：选「最有价值的下一次尝试」；同 build / canonical auto profile / `STRATA_VERIFY_PROFILE=1 STRATA_SPEC_T_CYCLE=4` / 64-token，重启后健康态（mtp 4.0–4.2 ms）。
+- **T4（n=20）总账**：base **44.39 ms**（window cost 49.52，tok_s 54.51）；resident+claim **51.43 ms**（55.83，47.18）；差 ~7 ms。逐相位差（base→resident，只列 |Δ|>0.02）：`waitB +15.82`（15.63→31.44）、`waitCPU −4.37`（4.37→0）、`hits −3.50`（4.59→1.09）、`waitA −1.62`、`copy+combine +1.55`（0.53→2.08）、`grp −0.87`、`router+plan −0.36`、`router +0.09`、`shared+quant +0.04`、`up +0.02`；两表合计 44.36 vs 51.23。
+- **读法**：base 是 CPU/GPU 混合（`verify window ... wait for rings 14.49 pool 26.22 ... CPU experts 6.44 distinct / 6.76 routed per layer`；`pool multi gate/up 24.69 + down 1.04 = 26.20 ms/round`），GPU 还要 `waitCPU`/`waitA`/`grp`；resident 的 `waitB` 31.44 就是 claim kernel（copy 在 PCIe 上限 ~31.6）——`waitB +15.8` 基本都用在 copy 上。**不是某处浪费，而是「GPU 全包」vs「CPU 混合」的结构之差**。非专家相位两臂几乎相同（qkv 2.42 / z 1.44 / out 1.46 / head 1.50 / hc ~2.9 / router 0.7–0.9 …都一致）。
+- **window graph 节点数**（`STRATA_VERIFY_NODES=1`，profile 开）：T4 window **2805 nodes**，其中 **1046 是 `gpu_stamp_kernel`**（`STRATA_VERIFY_PROFILE` 自己注入的，为 T4 profile 加的）→ 正常路径约 **1759 nodes**。最大项（除 stamp）：`native_quantize_q8_1` 145、`bf16_f32_mmvf_multi<256>` 122、`native_mmvq_multi*` 96+89+43+42+31、`s26_swiglu_q8_1` 96、`gr_down_q8_fast` 96、`gr_up_q8_fast` 96、`fn_down_kernel` 69、`memset` 48、`fn_resident_plan` 48、`native_swiglu_quantize_q8_1` 48、`sigmoid_scale_rows_vec4` 48、`quantize_q8_1` 48、`combine_k_vec4` 48、`route_multi` 48、`gdn_step_norm_multi` 36、`gdn_conv_l2_multi` 36、`gdn_ab_multi` 36、`norm` 36、`apply` 36 …（1-token window 2767 nodes，几乎同）。
+- **结论/下一步**：非专家 16ms 里既有真 float 计算也有 per-node 提交开销（R3 记录：同一 submission 内 kernel 间隔 ~1.4µs；整层常驻程序把 40 层 window 从 1561→12 launches，20.6→15.3 ms）。**唯一还有量级的杠杆是 R3 式整层常驻程序（work-claiming / STRATA_SIDE 32+128 的 FN 版）**：把 1759 个节点/窗压到几十个。按 2–3µs/节点粗估上限 4–6 ms；要转正需同时保住 non-expert 计算不被融合拖慢。
+- **已排掉**：①「resident 里把 idles 的 CPU pool 拉回来做一部分 miss」— 用 base 的 CPU 数回算（6.44 experts/layer = 26.2ms；8.34 misses/layer，copy 31.44ms）平衡点 ~per-layer 0.8ms 只到 ~parity，且 base 已是调好的 CPU/GPU 混合，不是本次选择；② 继续调 copy 机制（PCIe 已满 28.5GB/s，claim 仅比纯 copy 多 2.3ms）；③ 继续 cache 策略（Belady 上限已量过）。
+
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
