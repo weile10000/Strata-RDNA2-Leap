@@ -2,7 +2,7 @@
 
 ## 0. 先读哪些
 
-- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.14（最新：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略、§0.8 Qwen4 早期台阶复盘、§0.9 DFlash2 0.1.83 复测、§0.10 MTP 核验、§0.11 原排序前三项实测、§0.12 重启后干净态复测、§0.13 draft-vocab en +3.8%、§0.14 prefetch 无益/中文回退）**；§0.3–0.5 是旧 fork 的历史实验。
+- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.15（最新：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略、§0.8 Qwen4 早期台阶复盘、§0.9 DFlash2 0.1.83 复测、§0.10 MTP 核验、§0.11 原排序前三项实测、§0.12 重启后干净态复测、§0.13 draft-vocab en +3.8%、§0.14 prefetch 无益/中文回退、§0.15 pool-tasks/host-core/spec6/8 全不采用）**；§0.3–0.5 是旧 fork 的历史实验。
 - 当前工作树：`E:\Strata-leap-upstream`，分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` / `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`。
 - 旧分支档案：`E:\Strata-leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
 - 原始日志在各工作树的忽略目录 `bench-fn/`（未入库）。早期评估文档：`C:\Users\weile\Documents\deepseek-harness\default-workspace\Strata-RDNA2-Leap_迁移评估_Qwen3.8-Flash-Next-IQ3_S.md`（结论已被 §0.3–0.5 更新）。
@@ -22,6 +22,7 @@
 - §0.12 重启后干净态：健康 base **66.17 tok/s**（wait 15.3、draft 4.23、gate/up 22.6、slots 3483）；14:45–15:10 的 48–50 是 GPU 侧降速（wait→23.3、draft→7.6、CPU pool 不变）。重启后 `--mtp-q4 all` 中位 +0.2%/均值 −1.0%（tokens/round 3.25→3.16）→ 之前 +1.9% 收益作废；`STRATA_HC_REQ8=1` −8.2% 确认负。基线用 66.17，不要用 49。
 - §0.13 重启后 `--draft-vocab en`（`--mtp-draft-vocab .../draft_vocab_en.bin`）2×4 ABBA：base 中位 65.39 vs flag 67.88（**+3.8%**，均值 +4.3%）；draft head 106,299/212.9 MiB→40,525/81.2 MiB，槽位 +75，draft 4.21→3.32ms；**仅英文/code**，中文 prompt −22.1%（§0.14），不能全局默认。
 - §0.14 `STRATA_IQ_PREFETCH=4096` 中位 66.98→66.77（−0.3%，无益，默认 2048 保持）；en vocab 中文接受率 0.68→0.40、tokens/round 2.3→1.57、tok/s 56.06→43.68（−22.1%）。
+- §0.15 第 4/5 项收尾（patched auto，prompt_long_code 384；pool/host-core 各 8+8 样本，spec 各 4+4）：`--pool-tasks 36` 中位 +0.72%/均值 +0.08%、块方向 −3.2%/+0.9%/+1.6%/+0.9%（自动 18 保持）；`--host-core sibling` 中位 +0.20%/均值 +0.26%、四块 +0.1%/+0.9%/+0.7%/−0.7%（默认 first 保持）；`--spec 6` −1.2%（实际窗口 6→8，轮次 −21% 但每轮成本上升）；`--spec 8` −13.4%（verify 仍封顶 8，过度起草致接受率 0.80→0.61、T8 占 46–60/84–91 轮）。三项均不采用，下一项 Knapsack 目标专属 expert profile。
 - §0.11 原排序实测（一）：`STRATA_IQ3S_MT1=1` 在本机 AMD 是 no-op（`cpu_gather_fast` 要求 GenuineIntel）；`--mtp-q4 all` 2×4 ABBA base 中位 48.23 对 flag 49.14（+1.9%，两块同向），draft 7.64→6.18 ms/轮、接受率 0.793→0.804、槽位约同；`STRATA_HC_REQ8=1` 首块 −2.2%（槽位 +180，但接受率略降）。详细 §0.11。
 
 ## 2. 不要做 / 约束
@@ -36,11 +37,11 @@
 
 **先读 §0.9（排序 v3）**：Qwen4 的 70–80→~104 台阶来自省显存/草稿瘦身、dense/HC 微内核、dense prefill int8、Knapsack 排序，不只是第三轮 RT；DFlash2 已在 0.1.83 重测（同 build −8.2%），不再优先。按 §0.9D 排序列出：
 
-1. `STRATA_IQ3S_MT1=1` — 打 CPU gate/up（26 ms / 52 ms 每轮）；需过质量门禁。
-2. `--mtp-q4 all`（再拆 proj/head）— 草稿瘦身，Qwen4 Q4 草稿包同思路。
-3. `STRATA_HC_REQ8=1` — 与已在用的 `STRATA_HC_Q8=1` 不同；int8 HC 投影、省槽位。
-4. `STRATA_IQ_PREFETCH` 1024/4096、`--pool-tasks`、`--host-core sibling`；`--pool-workers` 7/9/11、host-core last 在 Qwen4 已判负，不重测。
-5. `--spec 6/8`（5 旧测无益）；随后 Knapsack 目标专属表 → 槽位/预算 → adaptive overlap → micro-PR / DENSE_I8 移植 → FN 整层常驻 / H2。
+1. `STRATA_IQ3S_MT1=1` — 本机 AMD no-op（`cpu_gather_fast` 仅 Intel），已排雷；不要重复测。
+2. `--mtp-q4 all` — 重启后健康态中位 +0.2%/均值 −1.0%，先前 +1.9% 作废；不采用。
+3. `STRATA_HC_REQ8=1` — 健康态 −8.2%，不采用。
+4. `STRATA_IQ_PREFETCH=4096` 无益；`--pool-tasks 36`、`--host-core sibling` 无稳定收益（§0.15）；`--draft-vocab en` 只对英文/code +3.8%、中文 −22.1%，仅条件候选，不可全局默认。
+5. `--spec 6/8` 均已测负（§0.15）。**下一步：Knapsack 目标专属 expert profile → 槽位/预算 → adaptive overlap → micro-PR / DENSE_I8 移植 → FN 整层常驻 / H2。**
 
 **已重测后不优先**：DFlash2 及其 draft-conf/spec6/selq4/block-input/fallback-none 组合（§0.9，0.1.83 同 build −8.2%）。**不适用 Qwen4 项**：k8v4（IQ3_S 持平）、DQ（未移植）、`STRATA_SIDE`、`STRATA_PF_DF`。auto 策略小样本噪声大、4 个正向开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不启用、扩大质量评测集与安静环境复测仍待做；若继续做上游升级保持 `exp/fn-iq3s-upstream` 小增量。
 
