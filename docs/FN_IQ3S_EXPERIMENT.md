@@ -598,6 +598,15 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **第二轮开关（64 单轮 base 64.24）**：route_w64 64.56、qabatch64 64.45（持平，未 ABBA）；l2_pf 63.56、fuse_head_gr 63.66（略低）；qsplitfuse 59.84、shstream 53.87（−17%，弃）；shforklate 66.51（+3.5%）→ 384 ABBA 两块：块1 base 68.83/69.39 → 69.73/69.66（+0.85%，但 base1 槽 3896 少），块2 base 69.88/69.34 → 69.0/70.29（0%）。合并 +0.5% 且不一致 → **不采用**。
 - 本轮只有 convab 过门（+1.5%，4+4 全正）。下一步可继续筛剩余开关 / 把 convab 思路扩到 QSA，或对 megakernel 补 Q4_K/Q6_K GEMV（工程量大）。
 
+## 0.32 QSA 融合尝试：把 `qsa_decode_attn_batch_gated_q8`（attention+gate+q8）在 gfx1030 放开（opt-in，不采用）
+
+- **候选**：decode QSA 有现成 `can_fuse_gq`：`qsa_decode_attn_batch_gated_q8` 把 attention batch + sigmoid gate + Q8_1 量化融在一个 merge kernel（doc: 0-ULP，省 2 launches & 14MB traffic/layer）。但条件用 `r9700_q4_qsa_fuse_gate()`（gfx1201 才 true）→ gfx1030 永远走分开路径。读代码：其通用 fallback（`launch_chunks_batch` + `attn_merge_v2_gate_q8_r97_kernel<kMergeU, CHUNK>`）无 gfx12 专用指令，gate/quantize 公式与分开的 `native_qsa_gate_apply` / `native_quantize_q8_1` 一致。
+- **改动**：`verify.cpp` `can_fuse_gq` 增加 opt-in env `STRATA_QSA_FUSE_GQ=1`（与 `r9700_q4_qsa_fuse_gate()` 并列）。
+- **验证**：64-token 输出与 base 逐字一致（有 4 处不同窗口宽度 T1/T4/T2/T3 但 token 序列同）。node dump：T4 window graph **2094 → 2034 nodes**（−60；native_quantize_q8_1 145→133、gate 12 消失等）→ 路径确认生效。
+- **384 ABBA 两块**：块1 base 69.13/69.05 → gq 68.96/70.49（+0.9%）；块2 base 70.71/70.64 → gq 69.3/70.55（−1.1%）。合并 4+4 中位 69.885 vs 69.89 → **持平**。→ **不采用**（env 保留 opt-in）。
+- 备注：块2 一次 gq 轮 arena FAILED → 作废重试（valid）。
+- 结论：QSA 侧的「gate+quantize 融合」本身不产生可观收益（QSA 只有 12 层，单层量级小）；下一步可以把 convab 式融合扩到 QSA 的别的相邻对（如 norm+rope、kv append）或转 megakernel 的 Q4_K/Q6_K GEMV。
+
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 

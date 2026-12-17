@@ -47,6 +47,7 @@
 - §0.29 **第一块融合切片 HC_PERSIST 试测（不采用）**：`STRATA_HC_PERSIST=1`（80 常驻 block persistent HC read，自检 1.9e-7）在 HC_Q8=0 bf16 下 T4 55.36→53.79ms（−1.57，+2.6%）；canonical HC_Q8=1 下原被拒，补了 Q8 模板（block_q8_0，q8_max_t=5，自检通过，输出一致）后 51.27→52.40ms（**+1.1 更慢**）。结论：专用 gr_*_q8_fast（3.74ms）比 bf16 默认（5.87）快 2.1，persistent Q8 朴素读取比专用慢 2.7 → 不启用。下一步 fusion 需先让 persistent Q8 读取达到专用 fast kernel 的效率。
 - §0.30 **共享收益并入 canonical base（`upstream0183-auto.json`）**：① `--vram-reserve-mib 400`（base r1600 63.90→66.41 +3.9%，槽 3350→3940）；② `--expert-profile experiments/fn_iq3s/expert-profile-knapsack.bin`（r400 base 臂 ABBA 66.45→68.085 **+2.5%**；先前 r400 只测过 claim 臂）。canonical base ≈**68.1 tok/s**；TSUM 等其余共享项本来就在 env。下一步=非专家融合（base T4 graph 2094 nodes）。
 - §0.31 **base 非专家融合第一轮**：`STRATA_MEGAKERNEL=1` 的 `use_mk` 要求 GDN qkv/gate/out 全 Q8_0，FN 实测 14/12/8 → 不可用（需补 Q4_K/Q6_K GEMV）。筛了一批未测过的 verify 融合开关（64 单轮 + 384 ABBA）：lfuse −2.5%、qfuse 持平、headmix +0.6% 噪声、qdedup 持平、sidemix/dfbranch −22% 弃；**`STRATA_FUSE_CONVAB=1`（GDN conv+a/b 合一个 launch）4+4 轮全正：base 中位 67.955→68.99 = +1.5%，已写进 canonical env**。
+- §0.32 **QSA 融合尝试（不采用）**：`can_fuse_gq`（`qsa_decode_attn_batch_gated_q8`：attention+gate+q8）在 gfx1030 被 `r9700_q4_qsa_fuse_gate()` 挡住；加 opt-in `STRATA_QSA_FUSE_GQ=1` 放开（通用 fallback kernel 无 gfx12 指令）。输出逐字一致，T4 graph 2094→2034 nodes（−60），但 384 ABBA 两块 +0.9% / −1.1%，合并持平 → 不采用。
 ## 3. 下一步
 
 **§0.27 之后**：Knapsack / per-layer / micro-PR / `STRATA_TSUM=1` / DENSE_I8 都已收尾。DENSE_I8 正确性已修但端到端 prefill 无收益（§0.27，不启用）。**下一步只剩整层常驻/融合**（非专家 18.1 ms/窗的 launch 开销）或换 copy 机制 / 降低 PCIe 字节（wait copy 占 prefill 47–72%）。

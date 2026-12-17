@@ -3796,7 +3796,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid;
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                const bool can_fuse_gq = strata::core::r9700_q4_qsa_fuse_gate() && !split_attn &&
+                static const bool qsa_fuse_gq_fn = [] { const char* v = std::getenv("STRATA_QSA_FUSE_GQ"); return v != nullptr && std::atoi(v) != 0; }();
+                const bool can_fuse_gq = (strata::core::r9700_q4_qsa_fuse_gate() || qsa_fuse_gq_fn) && !split_attn &&
                                          !st.kv_rot && !st.kv_hybrid && qb && xq_ != nullptr
 #ifdef STRATA_WITH_LOOP
                                          && !has_qsa_l
