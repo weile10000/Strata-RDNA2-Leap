@@ -21,8 +21,12 @@ RX 6800 XT (gfx1030, Windows HIP), anchored directly on official Strata `v0.2.33
   It accepts the auto policy log lines when `STRATA_FN_IQ3S_AUTO=1` is in the profile.
 - `quality_multiturn.py` — 8K-token four-turn quality check (needle retrieval -> memory ->
   arithmetic -> Python function), rule-scored, thinking off, temperature 0.
-- `upstream0183-auto.json` — opt-in auto-policy candidate: patched `build-fn-iq3s`
-  engine, `STRATA_FN_IQ3S_AUTO=1`, no explicit `STRATA_RDNA2_PERF` / `--pcie-frac`.
+- `upstream0183-auto.json` — **canonical base profile (promoted 2026-12-17, §0.34)**: patched
+  `build-fn-iq3s` engine, `STRATA_FN_IQ3S_AUTO=1`, no explicit `STRATA_RDNA2_PERF` /
+  `--pcie-frac`. Adopted shared gains: `--vram-reserve-mib 400`, `--expert-profile
+  experiments/fn_iq3s/expert-profile-knapsack.bin`, `STRATA_TSUM=1`, `STRATA_FUSE_CONVAB=1`
+  (old→new 384 ABBA +8.4%; 8K four-turn quality 4/4; Terminal serve smoke ok).
+  Resident/claim/DENSE_I8/QSA_FUSE_GQ/megakernel/HC_PERSIST stay opt-in and are NOT in it.
 - `bench_auto_policy.py` — explicit official 0.1.83 profile vs the auto profile ABBA.
 - `build_fn_iq3s_upstream.cmd` — Windows HIP build of the patched engine (gfx1030,
   flash_next, same flags as the 0.1.83 release build). The local build also includes

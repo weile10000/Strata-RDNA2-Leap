@@ -616,6 +616,13 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **相位 profile（VERIFY_PROFILE=1）**：base GDN dense chain（qkv 2.44+conv .12+ab .27+z 1.43+rec .60+outproj 1.46）=**6.31 ms**；mk 全部记在 `qkv gemv` = **9.81 ms**（+3.5ms，+55%），总 T4 39.22→42.82。→ RDNA3/4 调优的 persistent megakernel 在 gfx1030（RDNA2）上不划算，**不启用**（`STRATA_MEGAKERNEL` 仍 opt-in）。
 - 结论：megakernel 的 Q4_K/Q6_K/Q5_K/IQ4_XS GEMV 已实现且正确（这是前置工作），但 megakernel 本身在 RDNA2 上是负的，后续不值得在它上面 tuning。
 
+## 0.34 canonical base 扶正（2026-12-17 晚）
+
+- **old→new 端到端 384 ABBA**：old = 今日 adoption 之前的 canonical（`--vram-reserve-mib 1600`、shipped expert-profile、无 FUSE_CONVAB；两侧都带 STRATA_TSUM=1）；new = 现 `upstream0183-auto.json`（r400 + knapsack profile + FUSE_CONVAB=1 + TSUM）。old 65.16/63.87（中位 **64.515**，槽 3308/3301） → new **70.67/69.17（69.92）**，= **+8.4%**；槽 4033/4032；mtp 4.24–4.34 ms。两次 attempt-1 arena FAILED 已按 QC 作废重试，有效轮正常。
+- **质量门禁**（`quality_multiturn.py --profile experiments/fn_iq3s/upstream0183-auto.json`，8K 四轮）：**4/4 passed**（T1/T2 `willow-copper-417`、T3 `517`、T4 `def f(x=517): return x * 2`）；out `bench-fn/quality-multiturn-upstream0183-auto.json`，leftover [].（TSUM 非 bit-exact 的已知事实仍在；本门禁通过。）
+- **Terminal serve 冒烟**（`smoke_serve.py --profile .../upstream0183-auto.json` 绝对路径）：全 checks true —— started argv 含 `--vram-reserve-mib 400` + knapsack profile + `--adapt-every 1`、auto pcie-frac 0.40、env_RDNA2_PERF_0/ADAPT_FETCH_1、PORTABLE ok + large pages、无 arena FAILED、engine 0.1.83、HTTP 200、无残留。out `bench-fn/serve-smoke-canonical.json`。
+- **扶正**：`experiments/fn_iq3s/upstream0183-auto.json` 作为**推荐/正式 canonical base**（README 标注）。resident / claim / DENSE_I8 / QSA_FUSE_GQ / HC_PERSIST / megakernel 都仍 opt-in，不在 canonical 里。
+
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
