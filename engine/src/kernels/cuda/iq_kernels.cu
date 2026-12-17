@@ -9197,7 +9197,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
     // launch_gu); SwiGLU, the q8_1 quantization and the down rows (GGUF, at L.down_off) are the layout's own
-    static const bool v2 = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v && v[0] == '1'; }();
+    static const int v2mode = [] { const char* v = std::getenv("STRATA_EXPERT_V2"); return v ? std::atoi(v) : 0; }();
+    const bool v2 = v2mode == 1 || v2mode == 2;   // 1: 21/20 S26 only (original); 2: S26 + all FN formats below
+    const bool fn_v2 = v2mode == 2;
     if (v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
         // S26 STRATA_TSUM=1: the sums as one transposed butterfly per warp (s26_tsum.cuh; bitwise the same values)
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
@@ -9211,10 +9213,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return;
     }
     // FN IQ3_S: the same multi-column schedule for the other mixed expert formats of Flash-Next
-    // (gate/up 18 IQ3_XXS, 22 IQ2_S, 23 IQ4_XS; down 42 Q2_0).  Opt-in with STRATA_EXPERT_V2=1.
-    if (v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.n_embd == 2560 && L.n_ff == 640 &&
+    // (gate/up 18 IQ3_XXS, 22 IQ2_S, 23 IQ4_XS; down 42 Q2_0).  Opt-in with STRATA_EXPERT_V2=2.
+    if (fn_v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.n_embd == 2560 && L.n_ff == 640 &&
         (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
         (L.d_type == 20 || L.d_type == 42)) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "strata expert: FN V2 multi-column kernels active (gu 18/21/22/23, down 20/42)\n");
+        }
         const long long nh = (long long) cap_entries * L.n_ff;
 #define FN_V2(G, D) fn_launch_experts<G, D>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
         if (L.gu_type == 18 && L.d_type == 20) FN_V2(18, 20);
