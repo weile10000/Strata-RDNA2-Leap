@@ -271,7 +271,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 |---|---|---|
 | `--spec-min-p 0.5` | spec4+0.5 长答 79.7 / 短答 81.9；无 min-p 65.8/64.4（约 -20%） | 已在用 0.5 |
 | `--kv k8v4` | 40K 后 decode 54.2→71.7（+32%） | IQ3_S 旧实测持平，不重做 |
-| DFlash2 + Q4_0 草稿包 | MTP 68.9→76.7–78.3（+12%）；draft 省 ~1.8 GiB → 槽位 +10–17%，长答 115–157 | IQ3_S 的 DFlash2 慢于 MTP，不换；**草稿瘦身→省显存的思路**可类比 `--mtp-q4` |
+| DFlash2 + Q4_0 草稿包 | MTP 68.9→76.7–78.3（+12%）；draft 省 ~1.8 GiB → 槽位 +10–17%，长答 115–157 | 旧 0.1.58 结论已作废（§0.9 于 0.1.83 重测：仍 -8.2%，以新数据为准）；**草稿瘦身→省显存的思路**可类比 `--mtp-q4` |
 | `STRATA_DENSE_I8=1` + `DENSE_I8_UPMIX=1` | 40K prefill 1692→1840（+8.7%） | 0.1.83 HIP 没有这个开关（只剩 CUDA `DENSE_I8_TC`），要移植；只影响 prefill |
 | 3 个 micro PR（#7796 GDN n=2048 展开 / #7841 αβ tiling / #7834 Q8 HC stage-once） | 两个 decode 窗口 +7–10%（方向一致，作者称非强显著） | 为 q4_lite 2048 形状写的，FN hidden=2560 需重做/复测 |
 | `STRATA_HC_REQ8=1` | 第一/二轮所有候选都带；与 `STRATA_HC_Q8=1` 不同 | IQ3_S 从未单测；0.1.83 有通用 HIP 路径（欠量化会把 HC 投影转 int8+fp32/32 标度，腾 VRAM 给专家槽） |
@@ -286,7 +286,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 每轮约 52.3 ms：verify wait for rings 15.0 ms、CPU pool 27.8 ms（其中 gate/up 26.2、down 1.1）、MTP drafting 4.3 ms，其余约 5 ms。CPU pool 是第一大头；任何能直接降 gate/up 的开关排最前；`--mtp-q4` / `HC_REQ8` 走的是 Qwen4 早期同一机制（省显存/减字节→槽位/草稿）。
 
-### C. 修正后的 IQ3_S 探索排序
+### C. 修正后的 IQ3_S 探索排序（v2；DFlash2 复测后的 v3 见 §0.9）
 
 **第 0 步（测量纪律）**：先按 Qwen4 的教训固定输出/宽度做判定：`--spec-follow`、`STRATA_SPEC_T_CYCLE`、`STRATA_SPEC_TRACE`（同配置 greedy 会漂移、接受率随之漂移）；继续 ABBA、QC 门禁，并记录 gate/up ms、share、invalid attempts。
 
@@ -303,8 +303,48 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 | 9 | Qwen4 三项 micro-PR 给 FN 2560 重做；DENSE_I8 W8A8 dense-prompt 移植；RG=1 dense 的精度修复 | Qwen4 各 +7–10%（decode）/ +8.7%（prefill）；IQ3_S RG=1 误差偏大 | 需重编/精度门禁；DENSE_I8 仅 prefill |
 | 10 | FN 整层常驻/持久内核、H2(2560) | 最后的大工程，当前 CPU pool 尚是主瓶颈 | 高成本；先等 1–8 结论 |
 
-**先不做/已否**：IQ3_S 的 k8v4（持平）；DQ/DFlash2（更慢）；`STRATA_SIDE`、`STRATA_PF_DF`（q4_lite/DFlash2 专用）；RG=15；`--pool-workers` 7/9/11、host-core last（Qwen4 判负）；4 个正向开关（§0.7 判不显著）。`STRATA_HC_Q8=1`（已在用）≠ `STRATA_HC_REQ8=1`。
+**先不做/已否**：IQ3_S 的 k8v4（持平）；DQ（未移植）；DFlash2 已按 §0.9 在 0.1.83 重测（同 build 仍 -8.2%，降级）；`STRATA_SIDE`、`STRATA_PF_DF`（q4_lite/DFlash2 专用）；RG=15；`--pool-workers` 7/9/11、host-core last（Qwen4 判负）；4 个正向开关（§0.7 判不显著）。`STRATA_HC_Q8=1`（已在用）≠ `STRATA_HC_REQ8=1`。
+
+## 0.9 DFlash2 在 0.1.83 上的复测（排序 v3，2026-12-17 夜）
+
+§0.8 把「DFlash2 慢于 MTP」当既成事实不换，依据是 2026-11-08 的旧环境测试，不能直接代表 0.1.83。这里撤回先验，重测并修正排序。
+
+### A. 旧测试与新版的上游参考
+
+- 旧记录（`E:\Strata-0225\交接文档.md` §18.17，2026-11-08，0.1.58 时代）：MTP 49.0/41.3，DFlash2 单独 47.5/38.9，DFlash2+MTP 兜底 45.7/39.8 tok/s；当时用 `--spec 4 --spec-min-p 0.5` 的 IQ3_S profile、没有今天的 DFlash2 推荐 flags。
+- 包不是新因素：旧 `qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack`（339,694,592 B，SHA 4df2e5ab…c664c）与 0.1.83 `drafting.py` 的 `TUNED_NAME/TUNED_BYTES/TUNED_SHA256` 一致（Strata tuned、Q4_0 selector）。新版变化在引擎与推荐参数。
+- 0.1.83 Terminal `drafting.py` 给 DFlash2 的配方：`--draft dflash2 --draft-model <tuned selq4> --draft-fallback none --mtp-draft-vocab <file> --spec 6 --draft-conf <slot 分档>`；`--draft-conf` 档位 `≥12000→0.35, ≥7500→0.5, ≥3000→0.7, else→0.8`（按 drafter 开启后的引擎槽位数）。DFlash2 单独不加载 MTP 层：日志 drafter 626 MiB、selector Q4_0 省约 174 MiB；MTP 日志 1049 MiB。
+- 上游对 **Qwen4** 的 gfx103x 仍记 DFlash2 比 MTP 慢（`drafting.py` `QWEN4_HIP_DF2_CLASSES` 注释），但那是 Qwen4 / `QWEN4_SLOWER_ARCHS` 的矩阵，不能套给 Flash-Next IQ3_S。新 Terminal 对 FN + HIP gfx1030 不在 `AUTO_MTP` 例外（只有 hip gfx1201）也不在 `AUTO_MTP_FASTER`（只有 cuda sm86），即 `choice_of` 在 FN Auto 会选 DFlash2；旧 §0.5 的「Auto 仍是 MTP on RX6000」不能再当结论。
+
+### B. 复测设置（隔离）
+
+- 从上游签名 feed 取回 pin：`https://github.com/Niko1221/Strata/releases/download/v0.2.16/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack`，下载到 `bench-fn/dflash2/`，大小 339,694,592 B、SHA-256 4df2e5ab…c664c 校验通过。**未改生产。**
+- 官方 0.1.83 首轮 64-token 冒烟 40.35 tok/s 但 `large pages refused ... VirtualAlloc error 1450`，按 QC 作废（不计）。后续两臂统一用 patched `build-fn-iq3s/strata.exe`（分块大页 + `STRATA_FN_IQ3S_AUTO=1`；两臂日志均 `large pages (2097152 B)`、`share 102/256`、无 preset ON）。
+- DFlash2 臂：在 `upstream0183-auto.json`（同一 patched exe、auto 策略）上，去掉 `--mtp` 与 `--spec-min-p 0.5`，设 `--spec 6`，加 `--draft dflash2 --draft-model <tuned selq4.pack> --draft-fallback none --mtp-draft-vocab E:\Strata-data\mtp\rt\draft_vocab.bin --draft-tap block-input --draft-conf 0.8`（或扫其它 conf）。MTP 臂 = `upstream0183-auto.json`（spec4/min-p0.5）。
+- prompt_long_code 75 prompt tokens、384 新 token、greedy、每次新进程；384 token 全部有效（无 invalid retries）。日志 `bench-fn/dflash2-*`；汇总 `bench-fn/dflash2-combined-summary.json`。
+
+### C. 结果
+
+- **单次 conf 扫描（384 token）**：conf 0.8→42.56 tok/s（3025 槽）、0.7→41.59（2919）、0.5→36.25（2730）、0.35→39.31（2876）。自动槽位在 2730–3084 间波动，恰好跨 3000 的 0.7/0.8 分档，所以两者都测；最好只有 42.56。
+- **同 build、同时段 ABBA（2 块反向顺序：mtp,dflash2,dflash2,mtp / dflash2,mtp,mtp,dflash2）**：MTP 48.06 / 43.39 / 48.50 / 48.86（**中位 48.28**）；DFlash2 conf0.8 43.88 / 44.75 / 45.79 / 43.70（**中位 44.32**）→ **-8.2%**（均值 47.2 vs 44.53）。
+- 该时段 gate/up 噪声：MTP 25.8–33.3 ms（通常 ~26），DFlash2 18.1–20.1 ms；DFlash2 每轮更快（wait≈22.1 ms、pool≈20、draft≈5.0），但 384 token 需要 **161 轮**（接受率 0.79–0.80、2.37–2.39 tok/轮），MTP 只要 **120 轮**（3.17–3.24 tok/轮）。DFlash2 省下的池/draft 时间被多出的 34% 轮次吃掉。槽位 DFlash2 2942–3084 vs MTP 2611–2892。
+- **结论**：0.1.83 + tuned selq4 + 推荐 spec6/槽位 conf + block-input 的 DFlash2，在当前 384-token（短 prompt/代码风格输出）同 build ABBA 中**仍比 MTP 慢约 8%，不支持切默认**。它不再是一个「没测过」的假设，也不是因为旧环境就否掉；新数据支持继续用 MTP。若换更长上下文/不同输出长度，结论可能变（本轮只覆盖 384 token）；DFlash2 的 `--draft-vocab en` 等剩余旋钮未测。
+
+### D. 排序 v3（在 §0.8C 基础上，加入 DFlash2 结论）
+
+1. `STRATA_IQ3S_MT1=1`（CPU gate/up 最大头）
+2. `--mtp-q4 all`（后拆 proj/head；草稿瘦身）
+3. `STRATA_HC_REQ8=1`（int8 HC，省槽位）
+4. `STRATA_IQ_PREFETCH` 1024/4096、`--pool-tasks`、`--host-core sibling`；`--draft-vocab en` 同属低风险低预期（也适用于 MTP）
+5. `--spec 6/8` 与 `STRATA_SPEC_T_CYCLE` 测量（仅 MTP 主臂）
+6. Knapsack 目标专属表
+7. 槽位/预算（在 2/3 之后）
+8. `STRATA_PCIE_BALANCE=1`；`STRATA_ADAPT_OVERLAP=1` / wait-for-rings 15 ms overlap
+9. Qwen4 micro-PR 对 FN 重做；`DENSE_I8` 移植；RG=1 精度修复
+10. FN 整层常驻 / H2(2560)
+
+**已重测后不优先**：DFlash2 与它的 `--draft-conf`/`--spec 6`/selq4/draft-tap/fallback-none 组合（本轮 0.1.83 同 build −8.2%）。**仍未测但低成本**：`--mtp-q4`、`HC_REQ8`、`IQ3S_MT1`、`--draft-vocab en`。**已判负/不适用**：k8v4、DQ（未移植）、`STRATA_SIDE`、`STRATA_PF_DF`、RG=15、--pool-workers 7/9/11、host-core last、4 个正向开关。
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
-§0.6–0.8 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in 小补丁、分块大页补丁，以及早期 Qwen4 台阶复盘与 10 项 IQ3_S 探索排序（§0.8）。下一步按 §0.8C 第 1→10 顺位做 ABBA；租约/RG 仍未移植，4 个开关仍不默认启用。
+§0.6–0.9 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in、分块大页补丁、Qwen4 早期台阶复盘（§0.8）、DFlash2 在 0.1.83 重测（§0.9：同 build 仍 -8.2%）。下一步按 §0.9D 的 1→10 顺位做 ABBA；DFlash2 不优先；租约/RG 仍未移植，4 个开关仍不默认启用。

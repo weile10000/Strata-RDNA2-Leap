@@ -2,7 +2,7 @@
 
 ## 0. 先读哪些
 
-- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.8（最新（含 §0.8 早期 Qwen4 台阶复盘与探索排序）：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略）**；§0.3–0.5 是旧 fork 的历史实验。
+- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.9（最新：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略、§0.8 Qwen4 早期台阶复盘、§0.9 DFlash2 0.1.83 复测与排序 v3）**；§0.3–0.5 是旧 fork 的历史实验。
 - 当前工作树：`E:\Strata-leap-upstream`，分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` / `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`。
 - 旧分支档案：`E:\Strata-leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
 - 原始日志在各工作树的忽略目录 `bench-fn/`（未入库）。早期评估文档：`C:\Users\weile\Documents\deepseek-harness\default-workspace\Strata-RDNA2-Leap_迁移评估_Qwen3.8-Flash-Next-IQ3_S.md`（结论已被 §0.3–0.5 更新）。
@@ -17,6 +17,7 @@
 - 0.1.58 vs 0.1.83 小型配对（384 token，10 轮有效）：old 中位 63.48，new 中位 61.28 tok/s（-3.5%，小样本、有宿主噪声）；与上一轮“关预设约持平”一致，未见净增益。0.1.83 必须 `STRATA_RDNA2_PERF=0`，否则默认自动 RDNA2 预设约 28% 回退（§0.5）。
 - 旧 0.1.58 强配置历史结果：FETCH1 + adapt-every 1 + pcie-frac 0.40 约 62–65 tok/s（相对默认 50 左右提升）；非 bit-exact；审计 0 差异。见 §0.3–0.4。
 - §0.7 新结果：4 个正向开关 ABBA 均不显著（B6 +0.7% 均值、Q80 -2.0%、FUSE_WAIT -2.4%；FUSE_HITS 合并 8+8 +1.4%，p=0.335），**都不启用**。8K 四轮质量：新旧 × FETCH 开/关 4 配置全 4/4、答复逐字一致。auto 策略：`STRATA_FN_IQ3S_AUTO=1` 时自动关 preset 并默认 pcie-frac 0.40（显式仍优先），Terminal serve 冒烟通过。大页碎片 1450 用 pinned.cu 512MiB 分块提交补丁恢复（94 pieces）；同一 patched build 的 explicit vs auto 2×4 轮 ABBA：explicit 中位 61.72，auto 59.79（2 个 auto 慢轮 gate/up 28.3–28.6；正常 gate/up 两轮 61.62/61.28）→ 噪声范围内无惩罚证据；share 均 102/256。主 profile 仍用官方 0.1.83 + 显式设置，auto 保持 opt-in。
+- §0.9 DFlash2 0.1.83 复测：旧 11-08 的「DFlash2 慢于 MTP」是 0.1.58 环境；已下载 tuned selq4 pack（339,694,592 B, SHA 4df2e5ab…）、用 patched build 同 build 对比。conf 扫描 0.8→42.56、0.7→41.59、0.5→36.25、0.35→39.31（slots 2730–3084，cross 3000 档）；同 build 2×4 ABBA：MTP 中位 48.28 vs DFlash2(conf0.8) 44.32（**-8.2%**）。DFlash2 每轮更快（draft 5.0 vs 7.7ms、gate/up 19–20 vs 26–33ms）但 161 轮 vs 120 轮（2.39 vs 3.21 tok/轮）。结论：仍不切默认；DFlash2 相关 flags 已测（spec6/conf/selq4/block-input/fallback-none）。
 
 ## 2. 不要做 / 约束
 
@@ -28,7 +29,7 @@
 
 ## 3. 下一步
 
-**先读 §0.8**：Qwen4 的 70–80→~104 台阶来自省显存/草稿瘦身、dense/HC 微内核、dense prefill int8、Knapsack 排序，不只是第三轮 RT。按 §0.8C 排序列出：
+**先读 §0.9（排序 v3）**：Qwen4 的 70–80→~104 台阶来自省显存/草稿瘦身、dense/HC 微内核、dense prefill int8、Knapsack 排序，不只是第三轮 RT；DFlash2 已在 0.1.83 重测（同 build −8.2%），不再优先。按 §0.9D 排序列出：
 
 1. `STRATA_IQ3S_MT1=1` — 打 CPU gate/up（26 ms / 52 ms 每轮）；需过质量门禁。
 2. `--mtp-q4 all`（再拆 proj/head）— 草稿瘦身，Qwen4 Q4 草稿包同思路。
@@ -36,6 +37,6 @@
 4. `STRATA_IQ_PREFETCH` 1024/4096、`--pool-tasks`、`--host-core sibling`；`--pool-workers` 7/9/11、host-core last 在 Qwen4 已判负，不重测。
 5. `--spec 6/8`（5 旧测无益）；随后 Knapsack 目标专属表 → 槽位/预算 → adaptive overlap → micro-PR / DENSE_I8 移植 → FN 整层常驻 / H2。
 
-**不适用 Qwen4 项**：k8v4（IQ3_S 持平）、DQ、DFlash2（慢于 MTP）、`STRATA_SIDE`、`STRATA_PF_DF`。auto 策略小样本噪声大、4 个正向开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不启用、扩大质量评测集与安静环境复测仍待做；若继续做上游升级保持 `exp/fn-iq3s-upstream` 小增量。
+**已重测后不优先**：DFlash2 及其 draft-conf/spec6/selq4/block-input/fallback-none 组合（§0.9，0.1.83 同 build −8.2%）。**不适用 Qwen4 项**：k8v4（IQ3_S 持平）、DQ（未移植）、`STRATA_SIDE`、`STRATA_PF_DF`。auto 策略小样本噪声大、4 个正向开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不启用、扩大质量评测集与安静环境复测仍待做；若继续做上游升级保持 `exp/fn-iq3s-upstream` 小增量。
 
 **大页注意：** 13:32 起出现 `large pages refused ... VirtualAlloc error 1450`；已加 `pinned.cu` 512MiB 分块提交补丁恢复大页（`strata: large-page arena: committed 50295996416 B in 94 x 512 MiB pieces` + `large pages (2097152 B)`）。后续有效轮仍必须检查 `large pages (2097152 B)`；chunk 补丁是本地小补丁，未上游化。
