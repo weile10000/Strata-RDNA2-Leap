@@ -513,6 +513,9 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **384 ABBA claim 臂（old vs knap，reserve 1600）**：old 50.67/50.75（中位 50.71）→ knap **51.48/51.45（51.465）= +1.49%**，两轮 knap 都高于两轮 old；输出 1718 逐字一致；hit 88702→90707、miss 9.93→9.53(−3.8%)（`bench-fn/fnknap-abba384a/`）。
 - **384 ABBA base 臂（无 resident）**：old 63.50/64.28（63.89）→ knap 64.91/65.94（65.425）= **+2.4%**（`bench-fn/fnknap-abba384-base/`）。→ claim/base 从 −20.6% 到 −21.3%：**Knapsack 对两臂都是共享增益，没缩小 resident 相对差距**；只作候选，**未写进 canonical upstream0183-auto.json**。
 - **reserve400+knap 复核被环境/auto-shrink 抖动打断**：r400 的 auto shrink 有时落在 **3719–3814 槽（7.11–7.12 GiB，写后 free 300–311 MiB < need 810）** 而不是 3487（6.67 GiB）→ mtp drafting 26 ms（正常 4.1）→ ~39 tok/s，old/knap 两臂都慢（`fnknap-abba384-r400`、`-r400b`、`fnknap-r400-state`）。按 mtp>10ms invalid QC 全部作废；待重启/健康态后再补 r400 old-vs-knap ABBA。**重启前结论以 reserve 1600 的 ABBA 为准。**
+- **重启后 r400 ABBA**（`bench-fn/fnknap-abba384-r400d/`）：重启后 r400 的 auto-shrink 落在 **3911–4004 槽**（每次 run 不一样，健康态 mtp 4.14–4.29）。old 55.53/56.25（中位 **55.89**）vs knap 56.22/55.23（中位 **55.72**）→ **无差异（噪声内）**；hit 仍升（67.1%→68.7%）但 tok/s 没体现。→ **r400 下 knap 无收益**；只有 reserve 1600（2918 槽）的干净 ABBA 有 +1.49%。
+- **决定**：不把 knapsack profile 写进 canonical `upstream0183-auto.json`（共享增益、相对差距不缩；r400 下无益）。profile 与生成脚本已收进 `experiments/fn_iq3s/expert-profile-knapsack.bin` / `make_knapsack_profile.py`，可用 `--expert-profile <该文件>` 覆盖做 target 专属实验。
+- 观察：重启后 auto-shrink 的槽数不稳定（曾见 3487 / 3724 / 3911–4004），同一配置不同 run 的槽数会变，影响 r400 的 ABBA 对比；r1600 的 2918 槽稳定。
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
