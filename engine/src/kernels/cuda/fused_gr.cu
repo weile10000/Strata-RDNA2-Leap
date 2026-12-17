@@ -10365,7 +10365,7 @@ __device__ __forceinline__ double dot8d(const uint4 w, const float* x) {
     }
     return acc;
 }
-template <int T, bool DP = false>
+template <int T, bool DP = false, bool Q8 = false>
 __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     using A = typename std::conditional<DP, double, float>::type;
     __shared__ __align__(16) float xs[T][SL];
@@ -10405,16 +10405,36 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     const int nrows = inj ? NR : LR;
 #pragma unroll 3
     for (int r = hw; r < nrows; r += 16) {
-        const uint16_t* wrow = r < LR ? a0.w_down + (size_t) r * D : a0.w_inject + (size_t) (r - LR) * D;
-        const uint4 w = __ldg(reinterpret_cast<const uint4*>(wrow + col0) + hl);
         A acc[T];
+        bool q8_done = false;
+        if constexpr (Q8) {
+            if (r < LR) {   // STRATA_HC_Q8: block_q8_0 ([row][col/32], 34 B: fp16 d + 32 int8)
+                const int col = col0 + hl * 8;
+                const uint8_t* blk = a0.q8_down + ((size_t) r * (D / 32) + (size_t) (col / 32)) * 34;
+                const float d = q8_half(q8_ld16(blk));
+                const uint32_t qa = q8_ld16(blk + 2 + (col & 31)) | (q8_ld16(blk + 4 + (col & 31)) << 16);
+                const uint32_t qb = q8_ld16(blk + 6 + (col & 31)) | (q8_ld16(blk + 8 + (col & 31)) << 16);
 #pragma unroll
-        for (int k = 0; k < T; ++k) {
-            A v;
-            if constexpr (DP) v = dot8d(w, &xs[k][hl * 8]); else v = dot8(w, &xs[k][hl * 8]);
+                for (int k = 0; k < T; ++k) {
+                    A v = (A) d * (A) dot8q(qa, qb, &xs[k][hl * 8]);
 #pragma unroll
-            for (int o = 8; o > 0; o >>= 1) v += shfl_xor_persist(v, o);
-            acc[k] = v;
+                    for (int o = 8; o > 0; o >>= 1) v += shfl_xor_persist(v, o);
+                    acc[k] = v;
+                }
+                q8_done = true;
+            }
+        }
+        if (!q8_done) {
+            const uint16_t* wrow = r < LR ? a0.w_down + (size_t) r * D : a0.w_inject + (size_t) (r - LR) * D;
+            const uint4 w = __ldg(reinterpret_cast<const uint4*>(wrow + col0) + hl);
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                A v;
+                if constexpr (DP) v = dot8d(w, &xs[k][hl * 8]); else v = dot8(w, &xs[k][hl * 8]);
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) v += shfl_xor_persist(v, o);
+                acc[k] = v;
+            }
         }
 #pragma unroll
         for (int k = 0; k < T; ++k)
@@ -10486,22 +10506,43 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
         // batch, as before; q4_lite (hc_lr 256) 16 chunks, four a batch (it read 20 chunks a half before: past the row).
         constexpr int UPH = LR / 16, UPB = UPH % 5 == 0 ? 5 : 4;
         static_assert(LR % 16 == 0 && UPH % UPB == 0, "persistent hc read: hc_lr must split into halves of whole batches");
-        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * UPH;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
+        if constexpr (Q8) {   // STRATA_HC_Q8: block_q8_0 ([row][col/32], 34 B: fp16 d + 32 int8)
 #pragma unroll 1
-        for (int j0 = 0; j0 < UPH; j0 += UPB) {   // UPB chunks a batch (all of them at once costs registers)
-            uint4 w[UPB];
+            for (int j0 = 0; j0 < UPH; j0 += UPB) {
+                uint32_t qa[UPB], qb[UPB];
+                float sc[UPB];
 #pragma unroll
-            for (int q = 0; q < UPB; ++q) w[q] = __ldg(w4u + j0 + q);
-#pragma unroll
-            for (int q = 0; q < UPB; ++q)
-#pragma unroll
-                for (int k = 0; k < T; ++k) {
-                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8);
-                    else v[k] += dot8(w[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8);
+                for (int q = 0; q < UPB; ++q) {
+                    const int col = uh * (LR / 2) + (j0 + q) * 8;
+                    const uint8_t* blk = a0.q8_up + ((size_t) ui * (LR / 32) + (size_t) (col / 32)) * 34;
+                    sc[q] = q8_half(q8_ld16(blk));
+                    qa[q] = q8_ld16(blk + 2 + (col & 31)) | (q8_ld16(blk + 4 + (col & 31)) << 16);
+                    qb[q] = q8_ld16(blk + 6 + (col & 31)) | (q8_ld16(blk + 8 + (col & 31)) << 16);
                 }
+#pragma unroll
+                for (int q = 0; q < UPB; ++q)
+#pragma unroll
+                    for (int k = 0; k < T; ++k)
+                        v[k] += (A) (sc[q] * dot8q(qa[q], qb[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8));
+            }
+        } else {
+            const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * UPH;
+#pragma unroll 1
+            for (int j0 = 0; j0 < UPH; j0 += UPB) {   // UPB chunks a batch (all of them at once costs registers)
+                uint4 w[UPB];
+#pragma unroll
+                for (int q = 0; q < UPB; ++q) w[q] = __ldg(w4u + j0 + q);
+#pragma unroll
+                for (int q = 0; q < UPB; ++q)
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8);
+                        else v[k] += dot8(w[q], &lo[k][uh * (LR / 2)] + (j0 + q) * 8);
+                    }
+            }
         }
         float acc[T];
 #pragma unroll
@@ -10536,21 +10577,22 @@ struct DevState {
     double* sspd = nullptr;
     unsigned* bar = nullptr;
     int max_t = 0;      // 0: off on this card
+    int q8_max_t = 0;   // STRATA_HC_Q8: the largest T whose weight path passed the start-up check
     bool tried = false;
 };
 DevState g_dev[64];
 using KFn = void (*)(PArgs);
-template <bool DP>
+template <bool DP, bool Q8 = false>
 KFn kernel_t(int T) {
     switch (T) {
-        case 1: return persist_kernel<1, DP>;
-        case 2: return persist_kernel<2, DP>;
-        case 3: return persist_kernel<3, DP>;
-        case 4: return persist_kernel<4, DP>;
-        case 5: return persist_kernel<5, DP>;
-        case 6: return persist_kernel<6, DP>;
-        case 7: return persist_kernel<7, DP>;
-        case 8: return persist_kernel<8, DP>;
+        case 1: return persist_kernel<1, DP, Q8>;
+        case 2: return persist_kernel<2, DP, Q8>;
+        case 3: return persist_kernel<3, DP, Q8>;
+        case 4: return persist_kernel<4, DP, Q8>;
+        case 5: return persist_kernel<5, DP, Q8>;
+        case 6: return persist_kernel<6, DP, Q8>;
+        case 7: return persist_kernel<7, DP, Q8>;
+        case 8: return persist_kernel<8, DP, Q8>;
     }
     return nullptr;
 }
@@ -10558,7 +10600,10 @@ bool dp_on() {
     static const bool dp = [] { const char* v = std::getenv("STRATA_HC_PERSIST"); return v != nullptr && std::atoi(v) == 3; }();
     return dp;
 }
-KFn kernel_for(int T) { return dp_on() ? kernel_t<true>(T) : kernel_t<false>(T); }
+KFn kernel_for(int T, bool q8) {
+    if (dp_on()) return kernel_t<true, false>(T);   // the fp64 reference (STRATA_HC_PERSIST=3) is bf16 only
+    return q8 ? kernel_t<false, true>(T) : kernel_t<false, false>(T);
+}
 // s_memrealtime runs at 100 MHz on RDNA: a barrier gives up after 2 s in a read (never in a working run; it only turns a
 // hang into a wrong read) and after 50 ms in the start-up check (where a timeout means "not resident here")
 #if defined(__CUDACC__)
@@ -10572,7 +10617,8 @@ void launch(const FusedGrArgs* a, int n_tok, const DevState& st, cudaStream_t s,
     PArgs f;
     for (int t = 0; t < n_tok; ++t) f.a[t] = a[t];
     f.part = st.part; f.ssp = st.ssp; f.bar = st.bar; f.partd = st.partd; f.sspd = st.sspd; f.timeout_ticks = ticks;
-    kernel_for(n_tok)<<<NB, THREADS, 0, s>>>(f);
+    const bool q8 = a[0].q8_down != nullptr || a[0].q8_up != nullptr;
+    kernel_for(n_tok, q8)<<<NB, THREADS, 0, s>>>(f);
 }
 bool env_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_HC_PERSIST"); return v != nullptr && std::atoi(v) != 0; }();
@@ -10655,8 +10701,10 @@ void fused_gr_persist_init() {
     cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
     double worst = 0.0;
     int bad_t = 0, timeouts = 0;
+    uint8_t *dqd = nullptr, *dqu = nullptr;   // STRATA_HC_Q8: the same weights as block_q8_0 (34 B per 32 values)
+    int q8_max_t = 0, q8_timeouts = 0;
     // 0: the read agrees with the default read; 1: a barrier timed out (not resident); 2: wrong or a device error
-    auto check = [&](int T) -> int {
+    auto check = [&](int T, bool q8) -> int {
         FusedGrArgs a[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
             a[t] = FusedGrArgs{};
@@ -10665,6 +10713,9 @@ void fused_gr_persist_init() {
             a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = dwi; a[t].eps = 1e-6f;
             a[t].lo = dlo + (size_t) t * LR; a[t].rs = drs + (size_t) t * HC;
             a[t].inject_out = dio + (size_t) t * HC; a[t].mixed = dmix + (size_t) t * N;
+            if (q8) {
+                a[t].q8_down = (const uint8_t*) dqd; a[t].q8_up = (const uint8_t*) dqu;
+            }
         }
         std::vector<float> out[2];
         for (int which = 0; which < 2; ++which) {
@@ -10702,13 +10753,55 @@ void fused_gr_persist_init() {
     };
     int max_t = 0;
     for (int T = 1; T <= kFusedGrMaxT && ok; ++T) {
-        const int r = check(T);
+        const int r = check(T, false);
         if (r == 1) ++timeouts; else if (r == 2) { bad_t = T; ok = false; }
         if (r != 0) break;
         max_t = T;
     }
+    if (ok && max_t > 0) {
+        std::vector<uint8_t> qd(wd.size() / 32 * 34), qu(wu.size() / 32 * 34);
+        auto f2h = [](float f) -> uint16_t {
+            uint32_t u; std::memcpy(&u, &f, 4);
+            const uint32_t sign = (u >> 16) & 0x8000u;
+            const int e = (int) ((u >> 23) & 0xffu) - 127 + 15;
+            const uint32_t mant = u & 0x7fffffu;
+            if (e <= 0) return (uint16_t) sign;
+            if (e >= 31) return (uint16_t) (sign | 0x7c00u);
+            return (uint16_t) (sign | ((uint32_t) e << 10) | (mant >> 13));
+        };
+        auto quant = [&f2h](const std::vector<uint16_t>& src, std::vector<uint8_t>& q) {
+            for (size_t blk = 0; blk < src.size() / 32; ++blk) {
+                float v[32], amax = 0.0f;
+                for (int i = 0; i < 32; ++i) {
+                    const uint32_t u = (uint32_t) src[blk * 32 + (size_t) i] << 16;
+                    std::memcpy(&v[i], &u, 4);
+                    amax = std::fmax(amax, std::fabs(v[i]));
+                }
+                const float d = amax > 0 ? amax / 127.0f : 0.0f;
+                const uint16_t h = f2h(d);
+                uint8_t* bp = &q[blk * 34];
+                std::memcpy(bp, &h, 2);
+                for (int i = 0; i < 32; ++i) {
+                    const float qv = d > 0 ? v[i] / d : 0.0f;
+                    bp[2 + i] = (uint8_t) (int8_t) std::max(-127.0f, std::min(127.0f, std::nearbyintf(qv)));
+                }
+            }
+        };
+        quant(wd, qd); quant(wu, qu);
+        ok = cudaMalloc((void**) &dqd, qd.size()) == cudaSuccess && cudaMalloc((void**) &dqu, qu.size()) == cudaSuccess &&
+             cudaMemcpy(dqd, qd.data(), qd.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(dqu, qu.data(), qu.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+        if (!ok) cudaGetLastError();
+        for (int T = 1; T <= max_t && ok; ++T) {
+            const int r = check(T, true);
+            if (r == 1) { ++q8_timeouts; break; }   // not resident at this T: the smaller T stay valid
+            if (r == 2) { ok = false; bad_t = T; break; }
+            q8_max_t = T;
+        }
+    }
     cudaFree(dR); cudaFree(dbo); cudaFree(dinj); cudaFree(dwn); cudaFree(dxn); cudaFree(dlo); cudaFree(drs);
     cudaFree(dio); cudaFree(dmix); cudaFree(dwd); cudaFree(dwu); cudaFree(dwi);
+    if (dqd) cudaFree(dqd); if (dqu) cudaFree(dqu);
     cudaMemset(st.bar, 0, 64 * sizeof(unsigned));
     cudaDeviceSynchronize();
     cudaGetLastError();
@@ -10723,10 +10816,11 @@ void fused_gr_persist_init() {
         return;
     }
     st.max_t = max_t;
+    st.q8_max_t = q8_max_t;
     std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1: the verifier's hyper-connection read runs as one "
                          "persistent kernel (80 blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
-                         "the check; checked against the default read, max relative difference %.2g)\n", dev, mp, max_t,
-                 timeouts, worst);
+                         "the check; checked against the default read, max relative difference %.2g; Q8 weight path %s to T=%d (%d timeouts))\n", dev, mp, max_t,
+                 timeouts, worst, q8_max_t > 0 ? "checked" : "not checked", q8_max_t, q8_timeouts);
 }
 
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
@@ -10736,8 +10830,11 @@ bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream) {
     if (dev < 0 || dev >= 64) return false;
     const hcp::DevState& st = hcp::g_dev[dev];
     if (n_tok > st.max_t) return false;
-    if (a[0].q8_down != nullptr || a[0].q8_up != nullptr) return false;    // STRATA_HC_Q8: the default read
-    if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;      // #5560 STRATA_HC_REQ8: int8 rows + scales, the default read (it knows them)
+    if (a[0].s_down != nullptr || a[0].s_up != nullptr) return false;   // STRATA_HC_REQ8 (int8 + fp32 scales): the default read
+    const bool q8 = a[0].q8_down != nullptr || a[0].q8_up != nullptr;
+    if (q8 && n_tok > st.q8_max_t) return false;   // STRATA_HC_Q8: only the T the start-up check passed
+    if (q8 && hcp::dp_on()) return false;   // the fp64 reference has no Q8 path
+    if (a[0].q8_inject != nullptr) return false;   // STRATA_HC_Q8_INJECT: the inject rows stay on the default read
     for (int t = 0; t < n_tok; ++t)
         if (a[t].q8_mixed != nullptr) return false;                         // STRATA_QFUSE: the default read
     hcp::launch(a, n_tok, st, (cudaStream_t) stream, hcp::kTicksRun);
@@ -10749,6 +10846,3 @@ bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
 #endif
 
 }  // namespace strata::kernels
-
-
-

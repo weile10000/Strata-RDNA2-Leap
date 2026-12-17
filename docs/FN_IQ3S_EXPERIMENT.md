@@ -566,6 +566,14 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **结论/下一步**：非专家 16ms 里既有真 float 计算也有 per-node 提交开销（R3 记录：同一 submission 内 kernel 间隔 ~1.4µs；整层常驻程序把 40 层 window 从 1561→12 launches，20.6→15.3 ms）。**唯一还有量级的杠杆是 R3 式整层常驻程序（work-claiming / STRATA_SIDE 32+128 的 FN 版）**：把 1759 个节点/窗压到几十个。按 2–3µs/节点粗估上限 4–6 ms；要转正需同时保住 non-expert 计算不被融合拖慢。
 - **已排掉**：①「resident 里把 idles 的 CPU pool 拉回来做一部分 miss」— 用 base 的 CPU 数回算（6.44 experts/layer = 26.2ms；8.34 misses/layer，copy 31.44ms）平衡点 ~per-layer 0.8ms 只到 ~parity，且 base 已是调好的 CPU/GPU 混合，不是本次选择；② 继续调 copy 机制（PCIe 已满 28.5GB/s，claim 仅比纯 copy 多 2.3ms）；③ 继续 cache 策略（Belady 上限已量过）。
 
+## 0.29 第一块融合切片：STRATA_HC_PERSIST（persistent HC read）试测 + 补 Q8 权重支持（不采用）
+
+- **候选**：上游已有 `STRATA_HC_PERSIST=1`（`fused_gr.cu` 的 hcp::persist_kernel，80 个常驻 block、两次 grid barrier，按 Flash-Next 80=2560/32 的形状写好、注释还写着 gfx1030 测过）——文档未测过。它把每层两次 HC read（各 3 个 kernel）变成每次 read 1 个 persistent kernel。
+- **先探针（HC_Q8=0，bf16 HC 权重）**：gfx1030 上 init 自检通过（80 blocks on 36 multiprocessors，up to 8 tokens，0 timeouts，max rel 1.9e-7）。T4（VERIFY_PROFILE=1、SPEC_T_CYCLE=4、RESIDENT+CLAIM、64-token）ABBA：off 55.36 / 55.38 ms（tok_s 46.42/46.21） vs persist **53.79 / 53.71**（47.52/47.55）→ **−1.57 ms（+2.6% tok/s）**；HC 读 + router 段 6.85→5.50 ms。
+- **但 canonical 是 `STRATA_HC_Q8=1`**（GGUF Q8_0 block_q8_0 的 HC 投影）：`fused_gr_read_persist` 原来一看到 q8_down/q8_up 就 return false。于是补了 **Q8 权重支持**（opt-in 内）：persist_kernel 加 `Q8` 模板参数；down 从 `q8_down` 读 34B block（fp16 d + 32 int8，q8_ld16 拼 uint32 走 dot8q）；up 同理 `q8_up`；inject 行仍 bf16；init 自检加 Q8 变体（host 把随机 bf16 量化成 block_q8_0，逐 T 与默认 Q8 read 比）；T 增大到 6 时 80 blocks 不再全驻留（timeout）→ 记 `q8_max_t=5`（T4/T1 可用）；`DevState.q8_max_t`。
+- **Q8 结果（canonical env，ABBA）**：off 51.27/51.30（tok 49.3/48.78） vs persist **52.40/52.31**（48.62/48.72）→ **+1.1 ms 更慢**。输出 token 与 off 逐字一致；Q8 自检 max rel 1.9e-7，T=1..5 通过、T=6 timeout。HC 相位：off 3.74 ms（hc0/hc1 GDN 2.84+QSA 0.90）→ persist 2.52（hc-read0 1.94+0.58，注：相位归属变了，总时长才算数）。
+- **结论**：bf16 的 persistent HC read 确实赢 1.57 ms，但 canonical 的 Q8 专用读（3.74 ms）比 bf16 默认（5.87 ms）少 2.1 ms，且 persistent Q8 分支（朴素 block_q8_0 读取、16 lane 跨 4 个 34B block）比专用 `gr_down_q8_fast`/`gr_up_q8_fast` 慢 ~2.7 ms，净 +1.1 ms。**不采用**（默认仍关；代码留 opt-in `STRATA_HC_PERSIST=1` + Q8 支持）。下一步若继续 fusion：persistent Q8 的 block 读取要像专用 fast kernel 那样协作加载/合并（q8_four 式），否则 fuse 赢不过专用读。
+
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
