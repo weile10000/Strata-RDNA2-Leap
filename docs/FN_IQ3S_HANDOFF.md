@@ -2,7 +2,7 @@
 
 ## 0. 先读哪些
 
-- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.7（最新：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略）**；§0.3–0.5 是旧 fork 的历史实验。
+- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.8（最新（含 §0.8 早期 Qwen4 台阶复盘与探索排序）：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略）**；§0.3–0.5 是旧 fork 的历史实验。
 - 当前工作树：`E:\Strata-leap-upstream`，分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` / `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`。
 - 旧分支档案：`E:\Strata-leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
 - 原始日志在各工作树的忽略目录 `bench-fn/`（未入库）。早期评估文档：`C:\Users\weile\Documents\deepseek-harness\default-workspace\Strata-RDNA2-Leap_迁移评估_Qwen3.8-Flash-Next-IQ3_S.md`（结论已被 §0.3–0.5 更新）。
@@ -28,9 +28,14 @@
 
 ## 3. 下一步
 
-1. auto 策略：同 patched build explicit vs auto 2×4 轮已完成（中位 61.72 vs 59.79；慢轮 gate/up 28.3–28.6，正常轮 61.62/61.28 与 explicit 同档）。要下定论仍需安静环境更大样本。
-2. 扩大质量评测集/更长多轮；目前只有 8K 四轮固定集。
-3. 4 个开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不要默认启用；若再测需新证据。
-4. 若继续做上游升级，保持 `exp/fn-iq3s-upstream` 小增量，方便 rebase。
+**先读 §0.8**：Qwen4 的 70–80→~104 台阶来自省显存/草稿瘦身、dense/HC 微内核、dense prefill int8、Knapsack 排序，不只是第三轮 RT。按 §0.8C 排序列出：
+
+1. `STRATA_IQ3S_MT1=1` — 打 CPU gate/up（26 ms / 52 ms 每轮）；需过质量门禁。
+2. `--mtp-q4 all`（再拆 proj/head）— 草稿瘦身，Qwen4 Q4 草稿包同思路。
+3. `STRATA_HC_REQ8=1` — 与已在用的 `STRATA_HC_Q8=1` 不同；int8 HC 投影、省槽位。
+4. `STRATA_IQ_PREFETCH` 1024/4096、`--pool-tasks`、`--host-core sibling`；`--pool-workers` 7/9/11、host-core last 在 Qwen4 已判负，不重测。
+5. `--spec 6/8`（5 旧测无益）；随后 Knapsack 目标专属表 → 槽位/预算 → adaptive overlap → micro-PR / DENSE_I8 移植 → FN 整层常驻 / H2。
+
+**不适用 Qwen4 项**：k8v4（IQ3_S 持平）、DQ、DFlash2（慢于 MTP）、`STRATA_SIDE`、`STRATA_PF_DF`。auto 策略小样本噪声大、4 个正向开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不启用、扩大质量评测集与安静环境复测仍待做；若继续做上游升级保持 `exp/fn-iq3s-upstream` 小增量。
 
 **大页注意：** 13:32 起出现 `large pages refused ... VirtualAlloc error 1450`；已加 `pinned.cu` 512MiB 分块提交补丁恢复大页（`strata: large-page arena: committed 50295996416 B in 94 x 512 MiB pieces` + `large pages (2097152 B)`）。后续有效轮仍必须检查 `large pages (2097152 B)`；chunk 补丁是本地小补丁，未上游化。

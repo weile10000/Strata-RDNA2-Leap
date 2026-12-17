@@ -261,6 +261,50 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - 恢复后用**同一 patched build** 的显式 profile（同 exe，保留 `STRATA_RDNA2_PERF=0` + `--pcie-frac 0.40`）对 auto 做 2×4 轮 ABBA：explicit 61.72 / 61.72 / 61.19 / 62.25（中位 61.72），auto 58.29 / 61.62 / 57.79 / 61.28（中位 59.79）。两个 auto 慢轮 gate/up 28.3–28.6 ms（正常 gate/up 的两轮 61.62 / 61.28；explicit gate/up 25.8–26.4 ms）；两臂 share 均 102/256、无 preset ON。噪声范围内没有 auto 惩罚的证据，也没有独立吞吐增益。
 - 结论：自动策略功能等价、保持 **opt-in**；主 `upstream0183.json` 仍用官方 0.1.83 + 显式设置，未把 auto 设为默认。chunk 大页补丁是 Windows 大页碎片兜底（本地小补丁，未上游化）。
 
+## 0.8 早期 Qwen4 台阶（70–80→~104）复盘与 IQ3_S 探索排序（2026-12-17 晚）
+
+前一版优化方向只围绕 Round3 的 `104.40→168.9`，漏掉了 104 之前 Round1/2 与更早调优已带来的 70–80→~104 台阶。补记来源（本机 Qwen4 原记录，不在本仓库）：`F:\本地大模型优化\docs\第一轮移植验收报告.md`、`第二轮实验验收与技术报告.md`、`第三轮优化方案与意见.md`，以及 `E:\Strata-0225\Qwen4-35B-A3B-部署与调优.md`。
+
+### A. 早期台阶的构成（Qwen4，q4_lite；各数字不可相加）
+
+| 机制 | Qwen4 已测 | 对 IQ3_S 的平移 |
+|---|---|---|
+| `--spec-min-p 0.5` | spec4+0.5 长答 79.7 / 短答 81.9；无 min-p 65.8/64.4（约 -20%） | 已在用 0.5 |
+| `--kv k8v4` | 40K 后 decode 54.2→71.7（+32%） | IQ3_S 旧实测持平，不重做 |
+| DFlash2 + Q4_0 草稿包 | MTP 68.9→76.7–78.3（+12%）；draft 省 ~1.8 GiB → 槽位 +10–17%，长答 115–157 | IQ3_S 的 DFlash2 慢于 MTP，不换；**草稿瘦身→省显存的思路**可类比 `--mtp-q4` |
+| `STRATA_DENSE_I8=1` + `DENSE_I8_UPMIX=1` | 40K prefill 1692→1840（+8.7%） | 0.1.83 HIP 没有这个开关（只剩 CUDA `DENSE_I8_TC`），要移植；只影响 prefill |
+| 3 个 micro PR（#7796 GDN n=2048 展开 / #7841 αβ tiling / #7834 Q8 HC stage-once） | 两个 decode 窗口 +7–10%（方向一致，作者称非强显著） | 为 q4_lite 2048 形状写的，FN hidden=2560 需重做/复测 |
+| `STRATA_HC_REQ8=1` | 第一/二轮所有候选都带；与 `STRATA_HC_Q8=1` 不同 | IQ3_S 从未单测；0.1.83 有通用 HIP 路径（欠量化会把 HC 投影转 int8+fp32/32 标度，腾 VRAM 给专家槽） |
+| `STRATA_SIDE` Sideways GEMV（bit1/4 稠密/HC，bit16/64 DFlash2 resident） | 第一轮：短 JSON 86.5→102.7（+18.7%）、工具 91.5→102.7、32K 后 74.9→83.9；第二轮 side85_pf24 短 JSON 104.6、工具 105.2、长码 132.4、32K 后 85.6（side0_q4 对应 89.1/93.6/118.6/71.4） | `SIDE` 位是 q4_lite 专用；IQ3_S 的对应物只测过 RG=1 dense 且误差偏大，不能直接套 |
+| `STRATA_PF_DF=24` | DFlash2 草稿 GPU 再 -111µs/轮，<1% | DFlash2 专用，MTP 不适用；CPU 侧同类是默认 2048 的 `STRATA_IQ_PREFETCH` |
+| Qwen4 专用 rocBLAS 表 / Knapsack 专家表 | 表 +5.8% 长 prefill（234K）；Knapsack 首问 71.8→82.8（+15.3%）、四题均值 91.9→95.4（+3.8%） | IQ3_S 已用本机 `rocblas-tables-flash`；**目标专属 Knapsack 表还没有** |
+| `--mtp-q4 all` | Qwen4 当时用 MTP 测得中性（4,029–4,114 槽、无收益），随后换 DFlash2 才有 +12% | IQ3_S 以 MTP 为最终草稿器，0.1.83 的 `--mtp-q4 all/proj/head` 从未对其 A/B |
+
+**结论：70–80→104 的主要是五类**——省显存换更多专家槽（k8v4、Q4 草稿包）、更快草稿器（DFlash2 resident）、dense/HC 微内核（SIDE/HC_REQ8）、dense prefill int8（DENSE_I8）、专家排序（Knapsack）。它们都不是 Round3 的 lp2/RR/RT 整层常驻大工程。**这些类别里，上一版 IQ3_S 清单漏了 `--mtp-q4`、`STRATA_HC_REQ8=1`、`DENSE_I8`（需移植）和 3 个 micro PR 的 FN 重做；另外 Qwen4 后来把 `--pool-workers` 7/9/11、`--host-core last` 判负，上一版不该把它们列得靠前。**
+
+### B. 当前 IQ3_S 账本（0.1.83 强配置，384-token 的 119 轮）
+
+每轮约 52.3 ms：verify wait for rings 15.0 ms、CPU pool 27.8 ms（其中 gate/up 26.2、down 1.1）、MTP drafting 4.3 ms，其余约 5 ms。CPU pool 是第一大头；任何能直接降 gate/up 的开关排最前；`--mtp-q4` / `HC_REQ8` 走的是 Qwen4 早期同一机制（省显存/减字节→槽位/草稿）。
+
+### C. 修正后的 IQ3_S 探索排序
+
+**第 0 步（测量纪律）**：先按 Qwen4 的教训固定输出/宽度做判定：`--spec-follow`、`STRATA_SPEC_T_CYCLE`、`STRATA_SPEC_TRACE`（同配置 greedy 会漂移、接受率随之漂移）；继续 ABBA、QC 门禁，并记录 gate/up ms、share、invalid attempts。
+
+| 顺位 | 实验 | 预期/依据 | 成本/风险 |
+|---:|---|---|---|
+| 1 | `STRATA_IQ3S_MT1=1` | 直接打 CPU gate/up 26 ms；AVX2 单 token 组走多 token 内核（上游注释：单 token 组占 decode CPU 专家多数） | 单 env；改舍入→质量门禁 |
+| 2 | `--mtp-q4 all`（再拆 `proj`/`head`） | MTP 占 ~1049 MiB、草稿 4.3 ms/轮；Q4 dense/head 省显存且减字节；同 Qwen4 Q4 草稿包思路 | 单 flag；可能改接受率→质量门禁 |
+| 3 | `STRATA_HC_REQ8=1` | HC 投影 int8+scale，省 VRAM 给专家槽、减 HC 读字节；0.1.83 支持但 IQ3_S 没测 | 单 env；改舍入 |
+| 4 | `STRATA_IQ_PREFETCH` 扫 1024/4096（默认 2048）、`--pool-tasks`、`--host-core sibling` | CPU pool 大头；预取默认已在用，扫尾项 | 低风险；Qwen4 的 `--pool-workers` 7/9/11、host-core last 已判负，不要重测 |
+| 5 | `--spec 6/8`（5 旧测无益）＋`STRATA_SPEC_T_CYCLE` 量每宽度 | 接受率 81%、3.25 tok/轮；窗口成本未知 | 单 flag；改文本/接受率 |
+| 6 | Knapsack 目标专属专家表 | Qwen4 首问 +15.3%、均值 +3.8%；IQ3_S 专家大小 7 档更异构 | 需采集路由轨迹+新表；旧表回退 |
+| 7 | 槽位/预算：`--vram-reserve-mib`、`--kv-resident`、`--expert-cache`、`--adapt-swaps` | 2857 槽、每轮 162 次 fetch admission；但在 2/3 之后做更有意义 | Qwen4 4,450–4,520 槽后判槽位非瓶颈，不能先验外推 IQ3_S |
+| 8 | `STRATA_PCIE_BALANCE=1` 等自适应份额修正；`STRATA_ADAPT_OVERLAP=1` / wait-for-rings 15 ms overlap | 等待环 15 ms；0.1.83 在 Windows AMD 自动禁用 overlap | 后者需查禁用代码，属中期 |
+| 9 | Qwen4 三项 micro-PR 给 FN 2560 重做；DENSE_I8 W8A8 dense-prompt 移植；RG=1 dense 的精度修复 | Qwen4 各 +7–10%（decode）/ +8.7%（prefill）；IQ3_S RG=1 误差偏大 | 需重编/精度门禁；DENSE_I8 仅 prefill |
+| 10 | FN 整层常驻/持久内核、H2(2560) | 最后的大工程，当前 CPU pool 尚是主瓶颈 | 高成本；先等 1–8 结论 |
+
+**先不做/已否**：IQ3_S 的 k8v4（持平）；DQ/DFlash2（更慢）；`STRATA_SIDE`、`STRATA_PF_DF`（q4_lite/DFlash2 专用）；RG=15；`--pool-workers` 7/9/11、host-core last（Qwen4 判负）；4 个正向开关（§0.7 判不显著）。`STRATA_HC_Q8=1`（已在用）≠ `STRATA_HC_REQ8=1`。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
-§0.6–0.7 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in 小补丁、分块大页补丁。下一步：扩大质量集/多轮长度，安静环境复测 auto 吞吐，或继续做目标专属策略；租约/RG 仍未移植，4 个开关仍不默认启用。
+§0.6–0.8 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in 小补丁、分块大页补丁，以及早期 Qwen4 台阶复盘与 10 项 IQ3_S 探索排序（§0.8）。下一步按 §0.8C 第 1→10 顺位做 ABBA；租约/RG 仍未移植，4 个开关仍不默认启用。
