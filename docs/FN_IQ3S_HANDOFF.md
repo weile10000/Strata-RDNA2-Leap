@@ -41,6 +41,7 @@
 - 不把 bench-fn 日志提交；它已在 `.gitignore`。
 
 - §0.25 **micro-PR 复核**：3 个 PR 对 FN 2560/HIP 不适用（#7796 已有 2560/2048 分支；#7841 只在 n_tok>8、我们的 T=4；#7834 是 CUDA SM80 TC）。但 HIP 已有等价 stage-once 路径由 `STRATA_TSUM=1` 打开：384 ABBA claim 52.31→54.03 (+3.29%)、base 64.84→67.09 (+3.47%)，T4 52.98→51.64；`STRATA_TSUM=1` 已写进 `upstream0183-auto.json` env。**非 bit-exact**：384 在 token 117 分叉（123/384 相同），确定性；质量门禁未跑。
+- §0.26 **DENSE_I8 移植（opt-in，未解正确性）**：拷贝 dense_i8.cu/.h + CMake + gemm.hpp i8_buf_/w_scratch_once_ + f16_inplace hook + CHECK 参考。prefill 311 tokens 2692→651ms (4.13×) 但输出全 0；CHECK #0 正常 (rel 4.4e-3) 之后多 nonfinite；SKIP_K / 仅 K=2560 / TSUM=0 都仍全 0。默认关（upstream0183-auto.json 无 DENSE_I8），不启用。
 ## 3. 下一步
 
 **§0.24 之后**：Knapsack 目标 profile（目标 prompt 的 hits/bytes 密度）在 claim 臂 384 ABBA +1.49%（base 也 +2.4%，相对不缩）、r400 下持平 → 未采用，profile 存 `experiments/fn_iq3s/expert-profile-knapsack.bin`。`--expert-cache-per-layer` +0.23% 持平，不采用。下一步：micro-PR（#7841 αβ tiling/#7796 2560 展开）→ DENSE_I8（长 prefill）→ 整层常驻/融合。

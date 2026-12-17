@@ -148,6 +148,7 @@ private:
     static std::atomic<bool>& w16_auto_default_() { static std::atomic<bool> v{false}; return v; }
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
+    void* i8_buf_ = nullptr;         // HIP gfx103x: StrataDenseI8Buf (dense_i8.h) for STRATA_DENSE_I8=1
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
 #ifdef STRATA_RTX30_CUDA
     void* ampere_i8_state_ = nullptr; // CUDA 12.8+ sm_86 (STRATA_RTX30_Q4=1 fast): cuBLASLt INT8 / 16F dense prefill state
@@ -163,6 +164,7 @@ private:
 #endif  // STRATA_RTX30_CUDA
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
+    bool w_scratch_once_ = false;   // the dequant scratch holds this call's weight (STRATA_DENSE_I8 may overwrite it)
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that
@@ -191,7 +193,8 @@ private:
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;
     /// Y = X . W^T with FP16 out, written into Y's own rows and widened there (no buffer): prompt_f16() only.
-    void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy);
+    void f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                     bool w_scratch = false);
     bool mxfp8_nocache_ = false;
 };
 

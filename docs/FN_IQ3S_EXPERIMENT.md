@@ -535,6 +535,15 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **T4 profile（64-token）**：总 52.98→51.64 ms（window cost 57.11→55.76）；GDN hc0/hc1 down 0.788/0.764→0.628/0.583、up 0.755/0.749→0.687/0.678、qkv gemv 2.580→2.421、z 1.568→1.434、shared+quant 1.208→1.058、q+q-idx 1.191→1.110 等；ab 不变（0.271→0.269，不走 TSUM）。
 - **决定**：`STRATA_TSUM=1` 写进 canonical `experiments/fn_iq3s/upstream0183-auto.json` env（双臂共享 +3.3–3.5%）。
 
+## 0.26 DENSE_I8 移植（opt-in）：prefill 4.1× 但输出全 0——正确性 bug 未解，未启用
+
+- **移植内容**：从 `E:\Strata-leap-ng\engine\src\prefill\dense_i8.cu/.h`（0.1.73/Qwen4 的 RDNA2 W8A8 dense prompt GEMM）原样拷入 `engine/src/prefill/`；CMake HIP 段加源；`gemm.hpp` 加 `void* i8_buf_`、`bool w_scratch_once_`；`gemm.cu` 加 include、析构 free、`f16_inplace` 的 dense_i8 hook（`w_scratch && STRATA_DENSE_I8=1` → `strata_dense_i8_f16o`，含 `STRATA_DENSE_I8_CHECK` 参考）。
+- **踩的坑（都修）**：最初用 `W == scratch_` 判定（scratch_ 指针恒定 → 每次 f16_inplace 都触发）→ 移植参考的 `w_scratch_once_`（dequant 进 scratch 后置 true、f16 调用消费；bf16 路径 true）；声明同步。
+- **测试**（`F:\本地大模型优化\bench\prompt_agent_multi.txt`，311 prompt tokens，max-new 16，profile 默认 + DENSE_I8=1）：`prefill 311 tokens 2692 ms → 651 ms（4.13×）`，日志 `the dense projections run as W8A8 int8`。**但 `output :` 全 0（16 个 0）**，base 正常 85 字符；不可用。
+- **诊断**：`STRATA_DENSE_I8_CHECK` 对比（前 128 行 FP16 参考）：#0 T=311 N=320 K=10240 rel_l2 4.4e-3 正常，之后多数 shape nonfinite（如 N=10240 K=2560、N=6144 K=2560、N=320 K=10240 …）。SKIP_K 实验：skip 10240,320 时前两个（N=10240 K=2560 / N=6144 K=2560）通过（rel 7.8e-3 / 6.9e-3），但 output 仍全 0；只让 K=2560 走 dense 也是全 0；`STRATA_TSUM=0` 无变化。check 的 cublas 参考可能受 HIP `set_stream` 不更新 cublas handle 的竞态影响（分支里 cublasSetStream 只在 init；set_stream 的 #if 排除了 HIP），故 rel 结果只作线索。
+- **结论**：代码在，opt-in（默认 0 未写进 upstream0183-auto.json，默认路径行为不变）；**未解决 correctness，不启用**。下一步要查：dense_i8 在 0.2.33 的 f16_inplace 路径下的真实 failure（优先做无 cublas 的纯数值对拍，避免 CHECK 的 stream 竞态干扰），或看 0.1.73→0.2.33 gemm 差异。
+
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。
