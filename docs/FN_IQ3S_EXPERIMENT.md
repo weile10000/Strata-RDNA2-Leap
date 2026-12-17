@@ -345,6 +345,14 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 **已重测后不优先**：DFlash2 与它的 `--draft-conf`/`--spec 6`/selq4/draft-tap/fallback-none 组合（本轮 0.1.83 同 build −8.2%）。**仍未测但低成本**：`--mtp-q4`、`HC_REQ8`、`IQ3S_MT1`、`--draft-vocab en`。**已判负/不适用**：k8v4、DQ（未移植）、`STRATA_SIDE`、`STRATA_PF_DF`、RG=15、--pool-workers 7/9/11、host-core last、4 个正向开关。
 
+## 0.10 MTP 权重版本核验（2026-12-17 夜）
+
+- 本地 `E:\Strata-data\mtp\rt`（2026-10-19 生成）：dense.bin 116,099,072 B（SHA c724dc0b…），experts.bin 707,788,800 B（SHA 09398406…），dense.txt 1,880 B，draft_vocab.bin 425,196 B（SHA b1e1d3a7…，与上游 `terminal/data/draft_vocab.bin` 相同=默认 CJK 子集）。
+- 本地 `mtp-manifest.json` 的 31 个张量逐一对照上游 v0.2.33 `terminal/tools/mtp_fetch.py` 的 `SHA256`：**31/31 匹配**，pinned revision `de4b8e4d43b917e7706784d8bb445c9af86a3540`。
+- 上游 main 仍等于 v0.2.33（4f07a6b），`mtp_fetch.py` 的 `PINNED_REVISION` 没变。HuggingFace Qwen/Qwen3.8-Flash-Next 当前 HEAD 是 `812d96e1…`（lastModified 2026-11-07），比 pinned 的 2026-09-30 新，但对比两 revision 的 144 个文件：**只有 README.md、chat_template.jinja、tokenizer_config.json 变化**；131 个 model shard 的 size/hash 全部相同 → 没有更新的 MTP 或主干权重。
+- 转换器：上游 `mtp_rt.py` 与旧安装 diff 仅把 2560/640/512 泛化到 Qwen4 的 2048/512/256 形状（+7/-1 行），对 Flash-Next 输出不变；上游 setup 仍 `mtp_pack.py --experts q2_0` → `mtp_rt.py`。本机 `mtp-q2_0.gguf.report.json` 也记为 q2_0。没有找到 tuned MTP 一类替代权重。
+- 结论：**MTP 权重是上游 v0.2.33 的 pinned 最新版**（且与当前 HF 最新 revision 的权重一致）；没有可升级的新 MTP 权重。可调的只是运行时参数：`--mtp-q4 all|proj|head`（未测）、`--mtp-draft-vocab en`（未测）、`--spec`/`--spec-min-p`。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
-§0.6–0.9 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in、分块大页补丁、Qwen4 早期台阶复盘（§0.8）、DFlash2 在 0.1.83 重测（§0.9：同 build 仍 -8.2%）。下一步按 §0.9D 的 1→10 顺位做 ABBA；DFlash2 不优先；租约/RG 仍未移植，4 个开关仍不默认启用。
+§0.6–0.10 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in、分块大页补丁、Qwen4 早期台阶复盘（§0.8）、DFlash2 在 0.1.83 重测（§0.9）、MTP 权重版本核验（§0.10）。下一步按 §0.9D 的 1→10 顺位做 ABBA（第 1 项 STRATA_IQ3S_MT1=1 已待启动）；DFlash2 不优先；租约/RG 仍未移植，4 个开关仍不默认启用。

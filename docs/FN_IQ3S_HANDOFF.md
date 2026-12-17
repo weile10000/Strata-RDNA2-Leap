@@ -7,6 +7,7 @@
 - 旧分支档案：`E:\Strata-leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
 - 原始日志在各工作树的忽略目录 `bench-fn/`（未入库）。早期评估文档：`C:\Users\weile\Documents\deepseek-harness\default-workspace\Strata-RDNA2-Leap_迁移评估_Qwen3.8-Flash-Next-IQ3_S.md`（结论已被 §0.3–0.5 更新）。
 - 上游只读探针/隔离件：`E:\Strata-upstream-probe\artifacts\engine0183\strata.exe`（官方 0.1.83，未安装、未替换 0.1.58）。
+- MTP 核验（§0.10）：本地 `mtp/rt` 31 张量 31/31 匹配 v0.2.33 `mtp_fetch.py` pinned `de4b8e4…` 的 SHA256；HF 最新 `812d96e1…` 仅改 README/模板/tokenizer_config，权重未变；没有更新 MTP 可换。
 
 ## 1. 当前状态（exp/fn-iq3s-upstream）
 
