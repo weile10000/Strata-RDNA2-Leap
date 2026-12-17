@@ -471,6 +471,17 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **384 三臂 ABBA**（`bench-fn/fnclaim-abba384a/`，order base,res,claim,claim,res,base，6 轮全 valid）：base **61.43 / 62.20（中位 61.82）**；res（`STRATA_FN_RESIDENT=1`）**47.46 / 47.46**；claim（+`STRATA_FN_CLAIM=1`）**49.05 / 49.16（中位 49.11）** → claim 对 res **+3.5%**，对 base **−20.6%**（§0.19 是 −22.6%）。三组 resident 统计一致，输出一致。
 - **结论**：`STRATA_FN_CLAIM=1`（在 `STRATA_FN_RESIDENT=1` 下）optim-in；重叠只能盖住一部分 hit gate/up：claim kernel 33.87 vs 纯 copy 31.6 → 约 2.6 ms 收益。尚未转正；下一步依次：slot 预算（2917→~3935，C=61→82 模拟 64.5%，−4.2 ms）、静态热集 pin/LFU（+2–4 点，−1.5–2.5 ms）、miss gate/up 的 per-group copy-ready（再藏 ~3.2 ms）、整层常驻/融合。
 
+
+## 0.21 后继：slot 预算（reserve 400）对两臂都有效；miss gate/up copy-ready（claim2）无净收益
+
+- **slot 预算（`--vram-reserve-mib`）**：auto 先按 1600 MiB reserve 名义算 3935 槽（write 前），写完槽位后 free 只剩 97 MiB < need 2010 MiB（1600+218 draft+192 late）→ 缩到 2918 槽（C≈61）。用同一 auto profile 仅加 `--vram-reserve-mib N`（64-token profile 单轮，`bench-fn/fnclaim-reserve-sweep/`）：1600→2918 槽 T4 56.25 tok/s 45.44；1200→3107 54.71/46.14；1000→3210 53.99/46.60；800→3312 53.33/47.15；600→3414 52.72/46.79；400→3487 52.38/47.94；300→3541 但 mtp drafting 26 ms/round、ab 2.27（正常 4.1/0.27）→ VRAM 压力，弃。400 仍健康（mtp 4.10、ab 0.27、capture free 528 MiB）。
+  - 中途 19:45:42–19:48:50 出现一段 GPU 侧慢态（mtp drafting 26 vs 4.1、ab 2.27），使 `fnclaim-abba384-r400` 的 4 轮中 3 轮作废；同一时段 r1600 64-token 正常，慢态结束后重测正常 → 环境。复核加 QC：mtp drafting > 10 ms 的轮 invalid 重跑。
+  - **384 ABBA，reserve 400 同配置两臂**（`bench-fn/fnclaim-abba384-r400b/`）：base 65.10/66.46（中位 **65.78**） vs claim 53.12/53.08（中位 **53.10**）→ **−19.3%**（reserve1600 时 −20.6%）。slot 预算对两臂都大幅有效（base +6.4%、claim +8.1%），相对差距只小幅收窄。C=3487/48≈72.6 时 hit/miss 16.18/9.15（63.9%，与模拟 64.5% 吻合）。
+  - 结论：降 reserve 是共享配置收益（base 也吃到），**不写进 canonical upstream0183-auto.json**，只作为可选实验配置记录；名义 3935 槽在写完槽位后的真实 free 下到不了（explicit `--expert-cache 3935` 会只剩 ~97 MiB，未测、风险）。
+- **claim2 / per-group copy-ready**（`STRATA_FN_CLAIM_READY=1`，在 CLAIM=1 之上，**默认关**）：same grid 也领 miss gate/up tile。job 顺序按 hit block(ntiles tiles) → miss block(cch copy chunks + ntiles tiles) 交替；miss tile 的 copy index 由 plan 新写的 `miss_copy[i]` 给（-1 无 victim→直接 alias）；plan 同时清零 `copy_done[0..255)`；chunk 完 `__threadfence()`（**每个写入线程**）+ `__syncthreads()` + thread0 `atomicAdd(copy_done[ci],1)`；claim 到 miss tile 后 thread0 等 `copy_done[ci]==cch`（`clock64` deadline 1.5e9 ticks，超时用 `copy_src[ci]` alias 直接读）。hit/miss 用**两套独立 scratch**（新增 `fn_scratch_` = native_expert_scratch_bytes(max_t_*K, n_ff)），各一套 gate/up/h/hq，防 entry 索引相撞。新 `fn_gu_claim2_kernel / fn_launch_experts_claim2 / fn_expert_grouped_claim2`、`fn_miss_copy_ / fn_copy_done_`。
+  - 调试（都修了）：初版输出 263/315 错 → 补 threadfence + 把漏传的 gate2/up2 传进 claim2 kernel（之前 miss tile 写进 hit scratch 同一 entry 索引）。修后 64-token 输出 315 逐字一致。
+  - **结果无净收益**：64-token claim 49.39 vs ready 49.36 tok/s；同轮 T4 profile claim 54.65 vs ready 54.59 ms；waitB 33.02→35.33（+2.30）、copy+combine 2.48→0.16 —— miss gate/up 的 ~2.3 ms 整体搬进 claim kernel、没被重叠掉。判断：copy 已在 PCIe 带宽上限，再塞 ~600 个 tile（block 时隙 ~40%）会压低 copy 带宽；claim1 的 hit mix（600 tiles）已是这步的收益上限。默认关，代码作为 opt-in 保留。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。

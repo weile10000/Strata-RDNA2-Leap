@@ -4294,7 +4294,8 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
     int32_t* __restrict__ pl2, long long capx,
     uint32_t* __restrict__ stamp, uint32_t* __restrict__ clock,
     unsigned long long* __restrict__ copy_src, unsigned long long* __restrict__ copy_dst,
-    int32_t* __restrict__ copy_n, uint32_t* __restrict__ stats) {
+    int32_t* __restrict__ copy_n, uint32_t* __restrict__ stats,
+    int32_t* __restrict__ miss_copy, uint32_t* __restrict__ copy_done) {
     constexpr int NT = 256, NW = NT / 32;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
@@ -4424,6 +4425,7 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
         if (lane == 0) { s_best[warp] = best; s_bidx[warp] = bi; }
         __syncthreads();
         if (tid == 0) {
+            miss_copy[i] = -1;
             uint32_t bb = 0xffffffffu;
             int bx = -1;
             for (int w = 0; w < NW; ++w) if (s_best[w] < bb) { bb = s_best[w]; bx = s_bidx[w]; }
@@ -4437,6 +4439,7 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
                 s_ptr[g] = sp;
                 copy_src[nc] = alias[e];
                 copy_dst[nc] = sp;
+                miss_copy[i] = nc;
                 ++nc;
             }
         }
@@ -4472,19 +4475,22 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
         atomicAdd(stats + 2, (uint32_t) nc);
         *clock = tick + 1;
     }
+    if (tid < NT) copy_done[tid] = 0;
 }
 
 void fn_resident_plan(const int32_t* ids, int n_entries, int k, int32_t* res_layer,
                       const unsigned long long* alias_layer, int n_expert, const uint8_t* cache_base,
                       const unsigned long long* slot_off, long long blob, int32_t* plan, int32_t* plan2,
                       long long capx, uint32_t* stamp_layer, uint32_t* clock, unsigned long long* copy_src,
-                      unsigned long long* copy_dst, int32_t* copy_n, uint32_t* stats, void* stream) {
+                      unsigned long long* copy_dst, int32_t* copy_n, uint32_t* stats, int32_t* miss_copy,
+                      uint32_t* copy_done, void* stream) {
     if (n_entries <= 0 || n_entries > 256) {
         std::fprintf(stderr, "fn_resident_plan: %d entries (at most 256)\n", n_entries);
         std::exit(1);
     }
     fn_resident_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, alias_layer, n_expert,
-        cache_base, slot_off, blob, plan, plan2, capx, stamp_layer, clock, copy_src, copy_dst, copy_n, stats);
+        cache_base, slot_off, blob, plan, plan2, capx, stamp_layer, clock, copy_src, copy_dst, copy_n, stats,
+        miss_copy, copy_done);
     check("fn_resident_plan");
 }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)

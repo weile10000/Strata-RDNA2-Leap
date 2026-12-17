@@ -231,7 +231,8 @@ void fn_resident_plan(const int32_t* ids, int n_entries, int k, int32_t* res_lay
                       const unsigned long long* alias_layer, int n_expert, const uint8_t* cache_base,
                       const unsigned long long* slot_off, long long blob, int32_t* plan, int32_t* plan2,
                       long long capx, uint32_t* stamp_layer, uint32_t* clock, unsigned long long* copy_src,
-                      unsigned long long* copy_dst, int32_t* copy_n, uint32_t* stats, void* stream);
+                      unsigned long long* copy_dst, int32_t* copy_n, uint32_t* stats, int32_t* miss_copy,
+                      uint32_t* copy_done, void* stream);
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
 /// weights so their sum equals the row's original router weight sum.

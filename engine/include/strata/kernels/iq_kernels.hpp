@@ -105,6 +105,17 @@ void fn_expert_grouped_claim(const NativeExpertLayout& L, int64_t cap_groups, in
                              float* out, const unsigned long long* copy_src, const int32_t* copy_n,
                              void* staging, int64_t copy_per, const unsigned long long* copy_dst, uint32_t* claim,
                              int grid);
+/// STRATA_FN_CLAIM_READY: the claim2 call - hit and miss gate/up tiles plus the read-through copies in one grid
+/// (miss tiles wait for their own blob's copy_done chunks; miss_copy = plan's copy index per miss group, -1 none).
+void fn_expert_grouped_claim2(const NativeExpertLayout& L, int64_t cap_groups, int64_t cap_entries, void* stream,
+                              const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                              const int32_t* ent_dst, const int32_t* ent_tok,
+                              const unsigned long long* grp_ptr2, const int32_t* grp_start2, const int32_t* n_groups2,
+                              const int32_t* ent_dst2, const int32_t* ent_tok2,
+                              const void* x_q8_1, void* scratch, void* scratch2, float* out,
+                              const unsigned long long* copy_src, const int32_t* miss_copy, uint32_t* copy_done,
+                              void* staging, int64_t copy_per, const unsigned long long* copy_dst,
+                              uint32_t* claim, int grid);
 /// Addition 2 Stage 2: R9700 fused MoE GU + atomic-weighted-combine DOWN directly into bo_ (skips combine_k_vec4 & parts_out).
 bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
                                       const int32_t* grp_start, const int32_t* n_groups,

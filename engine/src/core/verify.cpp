@@ -944,6 +944,9 @@ Verifier::~Verifier() {
     if (fn_ev_copy_) cudaEventDestroy(fn_ev_copy_);
     if (fn_plan2_) cudaFree(fn_plan2_);
     if (fn_claim_) cudaFree(fn_claim_);
+    if (fn_miss_copy_) cudaFree(fn_miss_copy_);
+    if (fn_copy_done_) cudaFree(fn_copy_done_);
+    if (fn_scratch_) cudaFree(fn_scratch_);
     for (cudaStream_t s : df_side_)
         if (s) cudaStreamDestroy(s);
     if (df_fork_) cudaEventDestroy(df_fork_);
@@ -1798,6 +1801,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 cudaMalloc((void**) &fn_plan2_, (size_t) plan_i32_ * sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc((void**) &fn_claim_, sizeof(uint32_t)) != cudaSuccess ||
                 cudaMemset(fn_claim_, 0, sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_miss_copy_, (size_t) max_t_ * (size_t) ss.k * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_copy_done_, 256 * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMemset(fn_copy_done_, 0, 256 * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_scratch_, strata::kernels::native_expert_scratch_bytes((int64_t) max_t_ * ss.k, g.n_ff)) != cudaSuccess ||
                 cudaEventCreateWithFlags(&fn_ev_plan_, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&fn_ev_copy_, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
@@ -4370,7 +4377,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               fn_alias_ + (size_t) l * (size_t) g.n_expert, (int) g.n_expert,
                                               hits_.cache_base, slot_off_d_, (long long) hits_.blob, pl, fn_plan2_,
                                               (long long) max_t_ * K, fn_stamp_ + (size_t) l * (size_t) g.n_expert,
-                                              fn_clock_, fn_copy_src_, fn_copy_dst_, fn_copy_n_, fn_stats_, cs);
+                                              fn_clock_, fn_copy_src_, fn_copy_dst_, fn_copy_n_, fn_stats_,
+                                              fn_miss_copy_, fn_copy_done_, cs);
             stamp(l, 20, grp);
             // The plan has two blocks: pl = the resident hit groups, fn_plan2_ = the read-through groups.  The copy of
             // the missed blobs runs on the copy stream, so it overlaps the hit groups' compute.
@@ -4384,6 +4392,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             static const int fn_copy_grid = [] { const char* v = std::getenv("STRATA_FN_COPY_GRID"); return v != nullptr ? std::atoi(v) : 384; }();
             static const bool fn_claim = [] { const char* v = std::getenv("STRATA_FN_CLAIM"); return v != nullptr && std::atoi(v) != 0; }();
             static const int fn_claim_grid = [] { const char* v = std::getenv("STRATA_FN_CLAIM_GRID"); return v != nullptr ? std::atoi(v) : 0; }();
+            static const bool fn_claim_ready = [] { const char* v = std::getenv("STRATA_FN_CLAIM_READY"); return v != nullptr && std::atoi(v) != 0; }();
             if (fn_overlap && fn_ev_plan_ != nullptr && fn_ev_copy_ != nullptr && copy_ != nullptr) {
                 cudaEventRecord(fn_ev_plan_, cs);
                 cudaStreamWaitEvent(copy_, fn_ev_plan_, 0);
@@ -4395,6 +4404,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaStreamWaitEvent(cs, fn_ev_copy_, 0);
                 stamp(l, 22, grp);
                 grouped(p2_ptr, p2_start, p2_counts, p2_dst, p2_tok, 0, parts_out, false);
+            } else if (fn_claim && fn_claim_ready) {
+                // STRATA_FN_CLAIM_READY: hit and miss gate/up tiles plus the read-through copies in one claim grid
+                // (a miss tile waits for its own blob's copy chunks), then SwiGLU/q8_1 + down for both plans.
+                const auto& f = lay.fmt[(size_t) l];
+                NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                strata::kernels::fn_expert_grouped_claim2(L, cap, cap, cs, p_ptr, p_start, p_counts, p_dst, p_tok,
+                                                          p2_ptr, p2_start, p2_counts, p2_dst, p2_tok,
+                                                          nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_,
+                                                          fn_scratch_, parts_out, fn_copy_src_, fn_miss_copy_,
+                                                          fn_copy_done_, staging_, (int64_t) lay.blob_bytes(l) / 16,
+                                                          fn_copy_dst_, fn_claim_, fn_claim_grid);
+                stamp(l, 21, grp);
             } else if (fn_claim) {
                 // STRATA_FN_CLAIM: the hit gate/up tiles and the read-through copies share one work-claiming grid,
                 // then the hit SwiGLU/q8_1 + down; every copy is done when that launch returns.

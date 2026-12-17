@@ -732,6 +732,9 @@ private:
     uint32_t* fn_stats_ = nullptr;                   ///< device: hit groups / miss groups / admitted misses
     int32_t* fn_plan2_ = nullptr;                    ///< device: the read-through (miss) plan block (same layout as plan_)
     uint32_t* fn_claim_ = nullptr;                  ///< STRATA_FN_CLAIM: the work-claiming gate/up + copy launch's job counter
+    int32_t* fn_miss_copy_ = nullptr;               ///< STRATA_FN_CLAIM_READY: per miss group its copy index, -1 = no victim
+    uint32_t* fn_copy_done_ = nullptr;              ///< ... finished copy chunk count per copy index (plan zeroes 256)
+    void* fn_scratch_ = nullptr;                    ///< ... the miss plan's gate/up/h/hq scratch (hit_scratch_ is the hit plan's)
     cudaEvent_t fn_ev_plan_ = nullptr;               ///< plan -> copy stream fork
     cudaEvent_t fn_ev_copy_ = nullptr;               ///< copy -> compute join
     bool head_bitplane_used_[strata::kernels::kVerifyLongT + 1] = {};   ///< per-T: captured graph ran vhead_bitplane_argmax into m_out_ (head_logits_ lazy)
