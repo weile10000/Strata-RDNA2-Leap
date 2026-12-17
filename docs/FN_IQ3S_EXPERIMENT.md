@@ -624,6 +624,13 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **扶正**：`experiments/fn_iq3s/upstream0183-auto.json` 作为**推荐/正式 canonical base**（README 标注）。resident / claim / DENSE_I8 / QSA_FUSE_GQ / HC_PERSIST / megakernel 都仍 opt-in，不在 canonical 里。
 
 
+## 0.35 目录收纳 + IQ3_S 启动项更新（2026-12-18 凌晨）
+
+- **收纳**：E:\ 根下除 `Strata-data` 外全部搬进 **`E:\Strata\`**：`0225`（原 Strata-0225）、`leap-upstream`、`leap-ng`、`leap-round2`、`leap-round3`、`leap-work`、`upstream-probe`。`Strata-data` 原地不动。全量改绝对路径（单反斜杠 / JSON 双反斜杠 / 正斜杠三种写法，跳过 .git；174,312 处、约 15k 文件，含日志与 CMake 产物），并修了 4 个 git worktree 的 gitdir 指针（`leap-upstream`、`leap-ng` 是 `leap-round3` 的 worktree）。删旧 `build-fn-iq3s` 后重配、全量重新构建通过（157 targets）。canonical profile 的 exe/cwd/log/expert-profile/rocblas tuning 已自动指向新路径。path-rewrite commit：leap-upstream `129c5ecb1`（其它 repo 各自提交）。
+- **IQ3_S 启动项**：旧的 3 个 bat + 3 个 json 备份到 `E:\Strata\0225\launch-backup-iq3s-0158\`。新的 `run-sc117-iq3s.bat` → `E:\Strata\leap-upstream\experiments\fn_iq3s\upstream0183-auto.json`（0.1.83 canonical，端口 8080）；新的 `run-sc117-iq3s-nothink.bat` → 新建的 `upstream0183-auto-nothink.json`（canonical 的 reasoning_budget_tokens=0 / reasoning_effort=none 变体）。`run-sc117-iq3s-vision.bat` 与 vision json **保留旧 0.1.58**（新 canonical 未验过视觉）。
+- **冒烟**：搬家后 canonical 的 smoke_serve 全 checks true（引擎 exe 在 E:\Strata\leap-upstream\build-fn-iq3s\strata.exe，argv 含 r400/knapsack/adapt-every 1）；nothink 变体 smoke_serve ok=true、engine_0183/http_200、无残留。
+
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。
