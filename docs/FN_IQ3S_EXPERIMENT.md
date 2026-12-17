@@ -134,6 +134,60 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 `experiments/fn_iq3s/readthrough.json` 已更新为官方 0.1.58 + `STRATA_ADAPT_FETCH=1` + `--adapt-every 1` + `--pcie-frac 0.40`。实测 serve 启动命令包含 `--pcie-frac 0.40`，短请求返回 `OK`。基线回退仍是生产原 profile/二进制。
 
-## 1. 下一步
+## 0.5 官方大版本评估与分支策略（2026-12-17 中午，本节为最新状态）
 
-用独立 profile 做更长多轮/质量评测；如继续扩收益，可把 `pcie-frac` 最佳区间纳入目标专属自动策略或尝试“按字节的跨层淘汰/准入”；租约原型默认关闭。
+### 官方来源与隔离评测件
+
+- 上游官方仓库 `https://github.com/Niko1221/Strata`：v0.2.33（tag `v0.2.33` -> `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`，2026-12-16），Release 带 app0.2.33 / Control0.1.83 / engine0.1.83。
+- 官方包 `strata-engine-0.1.83-windows-x86_64-hip-rdna2.tar.gz`（185,541,558 B，archs gfx1030/31/32）已下载并解压到隔离目录 `E:\Strata-upstream-probe\artifacts\engine0183\`，**未安装、未替换** `E:\Strata-0225` 的官方 0.1.58。
+- 上游只读探针在 `E:\Strata-upstream-probe`（部分克隆，origin/main 已更新到 `4f07a6b`）；`bench-fn\official0183\`、`official0183-perf\`、`rdna2-flags\`、`rdna2-combo\`、`rt-routewin\` 保存本轮原始日志/脚本。
+
+### 本机 IQ3_S 实测（同一强配置：官方 exe、MTP spec4、int8 KV、FETCH=1、adapt-every1、pcie-frac0.40，384 token 贪心）
+
+| 引擎/配置 | decode tok/s | 结论 |
+|---|---:|---|
+| 旧官方 0.1.58 | 66.53 / 64.58 | 基线，平均≈65.56 |
+| 新官方 0.1.83，默认自动 RDNA2 预设 | 48.74 / 45.64 / 47.50 | **回退约28%**；日志 `RDNA2 perf preset ON without STRATA_GR_RDNA` |
+| 新官方 0.1.83，`STRATA_RDNA2_PERF=0` | 65.06 / 65.30 | 与新预设关闭基线持平；相对旧版无明确净增益 |
+
+新引擎本身没坏，**自动 RDNA2 九项预设对 IQ3_S 产生负迁移**；若未来用 0.1.83 跑 IQ3_S，profile 必须显式 `STRATA_RDNA2_PERF=0`。
+
+### 新 0.1.83 + `STRATA_RDNA2_PERF=0` 下单开各预设项（单轮筛选，有宿主 CPU 噪声）
+
+| 开关 | tok/s | 判定 |
+|---|---:|---|
+| 基线（预设关闭） | 65.30 | 对照 |
+| `STRATA_HIP_EXP8=1` | 64.27 | 略负/无益 |
+| `STRATA_SH_STREAM=1` | 54.98 | **明显负** |
+| `STRATA_SIDE_MIXER=2` | 52.47 | **明显负** |
+| `STRATA_ROUTE_WIN=1` | 66.03 | 噪声内 |
+| `STRATA_B6_MMVQ_ROWS=1` | 67.57 | 单项偏高，组合未稳定复现 |
+| `STRATA_Q80_ROWS1=1` | 66.71 | 单项略高，未稳定复现 |
+| `STRATA_FUSE_WAIT=1` | 66.37 | 略高/噪声 |
+| `STRATA_FUSE_HITS=1` | 65.96 | 约持平 |
+| `STRATA_ADAPT_OVERLAP=1` | — | 新版在 Windows AMD 自动禁用并告警，不是有效项 |
+| `STRATA_GR_RDNA=1` | — | 改变答案，预设默认不含，不作为默认 |
+
+组合筛选：`good2`(B6+Q80)64.95；`good4`(B6+Q80+FUSE_WAIT+FUSE_HITS)65.6；`good5`(再加 ROUTE_WIN)66.12；各加 `STRATA_HIP_MMVQ_IL=1` 为63.01/65.4。均无令人信服的叠加收益；其中一轮无开关基线因宿主 CPU pool 变慢（pool gate/up31.69ms vs正常23.5ms）只到52.02，属主机噪声，不能当策略差。正向单项若要采用，必须在安静环境做多轮 ABBA 复测。
+
+旧官方 0.1.58 上单独对照 `STRATA_ROUTE_WIN=0/1`（强配置）：62.415 vs 62.485 tok/s，中位基本相等；该开关对 IQ3_S 不是主要杠杆。
+
+### 官方 v0.2.33 的 AMD 改动与本机适用性
+
+- **AMD one engine（主要卖点）**：官方 Qwen4-35B-A3B `.strata` 档位在 RDNA4/RDNA3/3.5/RDNA2（含 gfx1030/31/32）从 `strata-q4-lite` 改跑主 `strata`。官方 RX 6700 XT Compact（gfx1031）数据：4K/16K prompt 441.9/461.8 tok/s（×2.87/×3.13），写入起始/4K后/16K后 32.9/50.6/36.7 tok/s（×1.27/×2.02/×2.29），答案与0.2.32同。**适用于官方 `.strata` 档位，不适用于我们的自定义 q4_lite pack，也不改变已在主引擎的 IQ3_S**；本机 RX6800XT 未直接测官方 Qwen4档位。
+- **WMMA prompt tile**：仅 gfx1100–1103/gfx1150–51/gfx1200–01（RDNA3/3.5/4），gfx1030 无 WMMA，RX6000 的 AMD-one 收益不是 WMMA。
+- **#9688 RDNA2 九项 decode 预设默认**：官方在 RX6700XT + Qwen4 q4_lite IQ2_S 上测 MTP/plain decode ×1.26–1.29、答案相同；在 IQ3_S+RT 上负迁移（上表），必须按模型/目标验证，不能盲信卡级默认。
+- **#9510 wave32 IQ2/IQ3 专家解码内核**：0.1.81/0.1.83 在 gfx1030/31/32 默认；上游 RX6700XT Qwen4 IQ2_S 增量约+1.4%。IQ3_S 虽含 IQ2/IQ3 类型，但端到端新引擎关预设仅约65.2 vs旧~65.6，未测到净增益。
+- **DFlash2 全 AMD 菜单**：RX6000 能用但比 MTP 慢1–9%，Auto仍是MTP；不改变 IQ3_S 不用 DFlash2 的结论。官方 RDNA2 主路线 MTP仍 `--spec3`（4只在RDNA3/4）；本机 MTP spec4 是手动实验配置。
+- **DFlash2/MTP/AMD-one** 等新功能可能值得用于官方 Qwen4 `.strata`，但与当前 FN IQ3_S 读穿实验分账。
+
+### 分支结论（已决定）
+
+1. **不对现有 `exp/fn-iq3s-leap` 做字面 git rebase 到上游 main。** fork 历史根 `4b33305` 是 isolated copy，不是上游提交；master含17个fork内提交，上游main(v0.2.33) 5708个可达提交且与fork无共同祖先，上游也不存在 `rdna_prog*.cuh`/`rdna_gemm.cu` 等定制文件。直接rebase等于重放整个孤立快照，冲突大且会危及已验证 Qwen4 Leap 路径。
+2. **保留当前分支作为 Qwen4-Leap 实验档案/回退。** 最新代码提交 `d9c9dc2`：只含FN安全门、RT租约 opt-in 原型和文档/profile；不删除。
+3. **下一步新建 `exp/fn-iq3s-upstream`，基线直接取官方 `v0.2.33` / `4f07a6b`。** 只移植文档、基准脚本、独立 profile 和必要的小改动；目标 profile 明确 `STRATA_RDNA2_PERF=0`，保留 `STRATA_ADAPT_FETCH=1 --adapt-every1 --pcie-frac0.40`。该分支以后 rebase 上游只重放很小增量。此分支**尚未创建**。
+4. 生产 `E:\Strata-0225` 原 profile、官方0.1.58二进制、`E:\Strata-data` 与 Qwen4 q4_lite 继续不动；官方0.1.83只在隔离目录。
+
+## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
+
+先创建上游锚定分支 `exp/fn-iq3s-upstream`（基于官方 `v0.2.33`），移植文档/脚本/profile；用官方0.1.83 + `STRATA_RDNA2_PERF=0` 复测。之后再做更长多轮/质量评测、正向小开关的正式ABBA、目标专属自动 PCIe/preset策略。租约原型默认关闭。
