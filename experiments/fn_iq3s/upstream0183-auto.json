@@ -44,6 +44,7 @@
     "STRATA_ROCBLAS_TUNING": "E:\\Strata-0225\\rocblas-tables-flash",
     "STRATA_HIP_PROMPT_F16": "1",
     "STRATA_HC_Q8": "1",
+    "STRATA_TSUM": "1",
     "STRATA_ADAPT_FETCH": "1",
     "STRATA_PIN_BY_NEED": "0",
     "STRATA_FN_IQ3S_AUTO": "1"

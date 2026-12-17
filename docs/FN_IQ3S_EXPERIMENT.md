@@ -524,6 +524,17 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **`--expert-cache-per-layer`（claim 臂，默认 1600 reserve）**：64-token base 50.61 → perlayer 51.17；hit 15034/7887（65.59%）→ 15114/7807（65.94%）；输出一致。384 ABBA（`bench-fn/fnperlayer-abba384/`）：base 52.36/52.29（**52.325**）vs perlayer 52.43/52.46（**52.445**）→ **+0.23%（噪声内）**，hit 62.73%→62.79%，1718 输出一致。→ **不采用**（离线模拟 +0.58pp 也没换来 tok/s）。这次 auto 槽数 3349/3340 vs 3312/3312，仍不稳。
 - 剩余（§0.22 计划）：micro-PR 挑 1 项 FN 2560 重做 → DENSE_I8（长 prefill）→ 整层常驻/融合。
 
+## 0.25 micro-PR 复核：三项对 FN 2560/HIP 不适用；发现 STRATA_TSUM=1 是未测过的 +3.3% 共享提速
+
+- **三个 Qwen4 micro-PR（GitHub API 元数据，均 closed/unmerged）**：
+  - #7796 `gdn_ab_body` 补 n==2048 的 8-pass 展开 — 本分支已有 2560 展开与 STRATA_Q4_OPT 的 2048 分支（verify_kernels.cu:138/163）→ 不适用。
+  - #7841 `gdn_ab_multi` 8-row token tiling（`gdn_ab_tiled_kernel`，`if tiled && n_tok > kVerifyNarrowT`）— `kVerifyNarrowT=8`、FN 窗口 T=4 → 条件不触发；我们 ab 段只有 0.27 ms/窗，上限 <0.2 ms → 不做。
+  - #7834 CUDA SM80 TC 的 `gr_up_q8_tc_kernel` stage-once（`gr_finalize_lo_kernel`）— HIP 的 `#if STRATA_GR_Q8_TC_SM80` 为 0 → 不适用。**但 HIP 自有等价物**：`ts`（`STRATA_TSUM=1`）→ `gr_mid_q8_kernel`（每 token 一次写 `m.a[k].lo/rs`）+ `gr_up_q8_split_kernel`（读 precomputed lo），`STRATA_GR_Q8_UP_COLS` 16/8 都试过。
+- **结果**：64-token claim：base 51.13 → TSUM+upcols16 51.96 / upcols8 51.90；**384 ABBA claim 臂**：base 52.28/52.34（52.31）→ TSUM(+upcols16) 54.06/54.00（**54.03**）= **+3.29%**，两次 tsum 输出/统计完全相同的确定性；**base 臂**：65.57/64.11（64.84）→ 67.39/66.79（**67.09**）= **+3.47%**。TSUM-only 384 run 54.07 且输出与 tsum16 相同 → **收益来自 STRATA_TSUM=1 本身**（up_cols 无关，tsum 的 HC q8 down/up 等变体）。
+- **输出不是 bit-exact**：64-token 相同；384-token 在 token 117 起分叉（123/384 相同），TSUM 两次彼此相同。质量门禁未跑。
+- **T4 profile（64-token）**：总 52.98→51.64 ms（window cost 57.11→55.76）；GDN hc0/hc1 down 0.788/0.764→0.628/0.583、up 0.755/0.749→0.687/0.678、qkv gemv 2.580→2.421、z 1.568→1.434、shared+quant 1.208→1.058、q+q-idx 1.191→1.110 等；ab 不变（0.271→0.269，不走 TSUM）。
+- **决定**：`STRATA_TSUM=1` 写进 canonical `experiments/fn_iq3s/upstream0183-auto.json` env（双臂共享 +3.3–3.5%）。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。
