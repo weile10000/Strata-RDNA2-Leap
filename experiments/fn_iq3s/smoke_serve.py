@@ -153,11 +153,17 @@ def main():
         time.sleep(2)
         text = log_path.read_text(encoding="utf-8", errors="replace")
         engine_started = next((l for l in text.splitlines() if "engine started:" in l), None)
+        auto_requested = env_subset.get("STRATA_FN_IQ3S_AUTO") == "1"
+        auto_preset_log = "FN IQ3_S auto policy: RDNA2 perf preset OFF" in text
+        auto_pcie_log = "FN IQ3_S auto policy: --pcie-frac 0.40" in text
+        evidence["auto_requested"] = auto_requested
+        evidence["auto_preset_log"] = auto_preset_log
+        evidence["auto_pcie_log"] = auto_pcie_log
         checks = {
             "engine_started_line": engine_started,
             "argv_adapt_every_1": "--adapt-every 1" in (engine_started or ""),
-            "argv_pcie_frac_040": "--pcie-frac 0.40" in (engine_started or ""),
-            "env_rdna2_perf_0": env_subset.get("STRATA_RDNA2_PERF") == "0",
+            "argv_pcie_frac_040": ("--pcie-frac 0.40" in (engine_started or "")) or (auto_requested and auto_pcie_log),
+            "env_rdna2_perf_0": env_subset.get("STRATA_RDNA2_PERF") == "0" or (auto_requested and env_subset.get("STRATA_RDNA2_PERF") in (None, "") and auto_preset_log),
             "env_adapt_fetch_1": env_subset.get("STRATA_ADAPT_FETCH") == "1",
             "no_rdna2_preset_on": "RDNA2 perf preset ON" not in text,
             "arena_portable_ok": "cudaHostRegister PORTABLE ok" in text,
@@ -166,6 +172,7 @@ def main():
             "engine_0183": "session is up (engine 0.1.83)" in text,
             "http_200": status == 200,
             "content_nonempty": bool(evidence.get("response_content")),
+            "auto_policy_if_requested": (not auto_requested) or (auto_preset_log and auto_pcie_log),
         }
         evidence["checks"] = checks
         evidence["ok"] = all(v for k, v in checks.items() if isinstance(v, bool))

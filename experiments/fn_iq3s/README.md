@@ -18,6 +18,17 @@ RX 6800 XT (gfx1030, Windows HIP), anchored directly on official Strata `v0.2.33
   `flag` (ABBA for one env flag on the new arm).
 - `smoke_serve.py` — Terminal serve smoke: reads the engine child env via psutil,
   sends one short /v1/chat/completions request, checks logs, stops the server tree.
+  It accepts the auto policy log lines when `STRATA_FN_IQ3S_AUTO=1` is in the profile.
+- `quality_multiturn.py` — 8K-token four-turn quality check (needle retrieval -> memory ->
+  arithmetic -> Python function), rule-scored, thinking off, temperature 0.
+- `upstream0183-auto.json` — opt-in auto-policy candidate: patched `build-fn-iq3s`
+  engine, `STRATA_FN_IQ3S_AUTO=1`, no explicit `STRATA_RDNA2_PERF` / `--pcie-frac`.
+- `bench_auto_policy.py` — explicit official 0.1.83 profile vs the auto profile ABBA.
+- `build_fn_iq3s_upstream.cmd` — Windows HIP build of the patched engine (gfx1030,
+  flash_next, same flags as the 0.1.83 release build). The local build also includes
+  the chunked 512 MiB large-page commit (upstream PR #9504 idea) that works around
+  Windows `VirtualAlloc error 1450` fragmentation; the log keeps `large pages (2097152 B)`
+  and adds `large-page arena: committed ... in 94 x 512 MiB pieces`.
 - `prompt_long_code.txt` — fixed 75-token prompt used by the reported numbers.
 
 ## Reproduce
@@ -41,7 +52,22 @@ $py = 'C:\Users\weile\AppData\Local\Strata\components\control\0.1.58\python\pyth
 
 # Optional ABBA for a positive flag on the new 0.1.83 arm
 & $py experiments/fn_iq3s/bench_readthrough.py flag --env STRATA_B6_MMVQ_ROWS=1
+
+# 8K four-turn quality check (use readthrough-0158.json for the old arm)
+& $py experiments/fn_iq3s/quality_multiturn.py --profile experiments/fn_iq3s/upstream0183.json --port 8091
+
+# Build the patched auto-policy engine, then its smoke and explicit-vs-auto ABBA
+cmd /c experiments\fn_iq3s\build_fn_iq3s_upstream.cmd
+& $py experiments/fn_iq3s/smoke_serve.py --profile experiments/fn_iq3s/upstream0183-auto.json --out bench-fn/serve-smoke-auto-0183.json --ready-file bench-fn/serve-ready-auto-0183.json --server-log bench-fn/serve-smoke-auto-0183.console.log
+& $py experiments/fn_iq3s/bench_auto_policy.py --max-new 384
+# optional: same-build explicit control (temporary profile) via
+#   --explicit-profile bench-fn\upstream0183-patched-explicit.json
 ```
+
+`STRATA_FN_IQ3S_AUTO=1` (opt-in, default off) turns on the target-specific policy in
+`generate.cpp` only for the flash_next geometry + Qwen3.8-Flash-Next/IQ3_S name +
+discrete gfx103x: RDNA2 preset off and `--pcie-frac 0.40` default. Explicit
+`STRATA_RDNA2_PERF` / `--pcie-frac` still win.
 
 Terminal serve manually:
 

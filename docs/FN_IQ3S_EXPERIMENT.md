@@ -196,7 +196,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 > 旧 §0.3–0.5 提到的 `experiments/fn_iq3s/readthrough.json` / `run_readthrough.cmd` 是旧分支档案文件名；本分支对应的旧 0.1.58 对照为 `readthrough-0158.json` / `run_readthrough_0158.cmd`，目标为 `upstream0183.json` / `run_upstream0183.cmd`。
 
 - 分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` → `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`；独立 worktree `E:\Strata-leap-upstream`。在 fork 仓库中 `git fetch upstream tag v0.2.33` 取得完整上游对象后建分支。旧分支 `exp/fn-iq3s-leap`（`E:\Strata-leap-round3`）原样保留为 Qwen4-Leap 档案。
-- 上游树只增加文档/实验资产：本文件、`docs/FN_IQ3S_HANDOFF.md`、`experiments/fn_iq3s/*`，以及 `.gitignore` 的 `/bench-fn/`。**没有移植** fork 的 `rdna_mmvq.cu` / `rdna_gemm.cu` 安全门、RG、`STRATA_ADAPT_FETCH_LEASE` 租约或常驻/内核改动；engine、terminal 源码与 v0.2.33 相同。
+- 上游树只增加文档/实验资产：本文件、`docs/FN_IQ3S_HANDOFF.md`、`experiments/fn_iq3s/*`，以及 `.gitignore` 的 `/bench-fn/`。**没有移植** fork 的 `rdna_mmvq.cu` / `rdna_gemm.cu` 安全门、RG、`STRATA_ADAPT_FETCH_LEASE` 租约或常驻/内核改动；§0.6 时 engine、terminal 源码与 v0.2.33 相同（§0.7 另加两处小补丁：generate.cpp 自动策略、pinned.cu 分块大页）。
 - 独立 profile：`experiments/fn_iq3s/upstream0183.json`（目标，隔离 `E:\Strata-upstream-probe\artifacts\engine0183\strata.exe`）与 `experiments/fn_iq3s/readthrough-0158.json`（旧 0.1.58 对照）。两者沿用 §0.3–0.4 强配置：`STRATA_ADAPT_FETCH=1`、`--adapt-every 1`、`--pcie-frac 0.40`、`STRATA_ROUTE_TAIL_SKIP=0`、`STRATA_ROCBLAS_TUNING=E:\Strata-0225\rocblas-tables-flash`、`STRATA_HIP_PROMPT_F16=1`、`STRATA_HC_Q8=1`、`STRATA_PIN_BY_NEED=0`、MTP spec4、int8 KV、262144 context 等；目标 profile 额外设 `STRATA_RDNA2_PERF=0`。
 - 复现脚本：`experiments/fn_iq3s/bench_readthrough.py`（`pair` / `matrix` / `pcie` / `flag`，内置锁页 QC、自动重试、0.1.83 preset 断言）；`experiments/fn_iq3s/smoke_serve.py`（Terminal serve 冒烟）；固定 75-token 的 `prompt_long_code.txt`。启动器 `run_upstream0183.cmd` / `run_readthrough_0158.cmd`。
 
@@ -217,6 +217,50 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 **上游分支结论：** 0.1.83 跑 IQ3_S 必须保留 `STRATA_RDNA2_PERF=0`；读穿强配置可原样复用；无证据支持移植旧 fork 的 RG/租约/常驻代码。
 
+## 0.7 后续实验：正向开关 ABBA、8K 多轮质量、自动策略（2026-12-17 下午）
+
+### A. 正向开关正式 ABBA（0.1.83 + `STRATA_RDNA2_PERF=0`）
+
+- 方法：`bench_readthrough.py flag --env KEY=1 --repeats 2 --max-new 384`，顺序 `base,flag,flag,base` ×2（每开关 4 base + 4 flag，384 token 贪心，QC 门禁同 §0.6）。FUSE_HITS 因首轮名义正向，追加 2 块确认（再 8 轮）。
+
+| 开关 | base 中位 | flag 中位 | 均值差 | 两块均值差(%) | 判定 |
+|---|---:|---:|---:|---|---|
+| `STRATA_B6_MMVQ_ROWS=1` | 58.74 | 59.66 | +0.7% | +1.8 / -0.5 | 块间不一致，不显著 |
+| `STRATA_Q80_ROWS1=1` | 59.59 | 58.93 | -2.0% | -0.9 / -3.2 | 负（另有 1 次无效尝试，已重试） |
+| `STRATA_FUSE_WAIT=1` | 62.46 | 59.71 | -2.4% | -3.2 / -1.6 | 负 |
+| `STRATA_FUSE_HITS=1` | 58.59 | 59.43 | +2.5% | +0.7 / +4.3 | 追加确认 |
+| FUSE_HITS 确认（4+4） | 59.27 | 60.40 | +0.4% | -0.9 / +1.6 | 块间不一致 |
+| FUSE_HITS 合并（8+8） | 58.76 | 59.46 | +1.4% | +0.7 / +4.3 / -0.9 / +1.6 | 置换 p=0.335，不显著 |
+
+- 40 轮有效（含确认）+ 1 次作废尝试（Q80：`cudaHostRegister PORTABLE ok` 但无 `large pages (2097152 B)`，自动重试成功；全部记录无 arena FAILED，`leftover_strata=0`）。
+- 结论：**4 个开关均未达到稳定正向**，不写入 profile；B6/FUSE_HITS 名义略高但块间不一致、不显著。继续默认不启用这 4 个开关。
+
+### B. 8K 长上下文多轮质量评测
+
+- `quality_multiturn.py`：固定 4 轮对话，首轮为 ~8K token 的仓库文档 haystack（在 50% 处埋入暗号 `willow-copper-417`，实际 7344 prompt tokens），随后 T2 复述暗号、T3 数字 +100、T4 写 `f(x=517)` 返回 2x 的 Python 函数；thinking 关闭、temperature 0。规则判分 4 项（检索/记忆/算术/代码可执行），并核对 `f()==1034`。
+- 四个配置：新旧 × `STRATA_ADAPT_FETCH` 开/关（关=仅把 env 改 0，其他不变）。**全部 4/4 通过**，四组 4 轮答复逐字相同（同一 sha256）；日志均 `PORTABLE ok`、大页生效、无 preset ON、无 arena FAILED。
+
+| 配置 | FETCH | 通过 | T1 prompt | 4 轮总耗时 |
+|---|---:|---:|---:|---:|
+| 0.1.83 `upstream0183.json` | 1 | 4/4 | 7344 | 9.20 s |
+| 0.1.58 `readthrough-0158.json` | 1 | 4/4 | 7344 | 9.78 s |
+| 0.1.83 FETCH=0 对照 | 0 | 4/4 | 7344 | 10.60 s |
+| 0.1.58 FETCH=0 对照 | 0 | 4/4 | 7344 | 10.44 s |
+
+- 读穿开/关、旧/新均通过同一固定集；这是小样本固定集（不是完整质量认证）。证据：`bench-fn/quality-multiturn-summary.json`、`quality-multiturn-*.json`。
+
+### C. 目标专属自动 PCIe/preset 策略（opt-in 小补丁）
+
+- 源码：`engine/src/program/generate.cpp` 新增 `fn_iq3s_auto_target()`（+40 行）；`STRATA_FN_IQ3S_AUTO=1`（默认关）。目标签名：`flash_next` 编译几何 + 2560/48/512/10 维度 + native 名含 `qwen3.8-flash-next` 与 `iq3_s`（或 pack 名含 `iq3_s`）+ discrete gfx103x。
+- 命中时：`STRATA_RDNA2_PERF` 未设则自动按 0（不启 RDNA2 预设，日志 `strata: FN IQ3_S auto policy: RDNA2 perf preset OFF (STRATA_RDNA2_PERF=0)`）；`--pcie-frac` 未给则默认 0.40（日志 `strata generate: FN IQ3_S auto policy: --pcie-frac 0.40 ...`）。显式 env/flag 仍优先，其他目标与默认未变。
+- 用同款 Windows HIP 构建（`experiments/fn_iq3s/build_fn_iq3s_upstream.cmd`，`build-fn-iq3s/strata.exe`，`--geometry`=flash_next）。tag `4f07a6b` 的 engine 目录与官方 0.1.83 源提交 `158d71b` 逐文件相同（该提交是 tag 的祖先）。
+- 新 profile `experiments/fn_iq3s/upstream0183-auto.json`：patched exe + `STRATA_FN_IQ3S_AUTO=1`，去掉了显式 `STRATA_RDNA2_PERF` 与 `--pcie-frac 0.40`，其余不变。Terminal serve 冒烟通过（`bench-fn/serve-smoke-auto-0183.json`）：`auto_requested=true`、两条 auto policy 日志命中、无 `RDNA2 perf preset ON`、`cudaHostRegister PORTABLE ok; large pages (2097152 B)`、HTTP 200 返回“正常”。chunk 补丁后重跑仍通过（`bench-fn/serve-smoke-auto-0183-chunk.json`）。
+- 显式 vs auto 的 4 轮 ABBA（384 token，官方 0.1.83 explicit 对 patched auto）：explicit 59.85 / 53.18（中位 56.52），auto 51.81 / 56.51（中位 54.16）；两臂日志 `pcie experts ... share 102/256`（=0.40）、`--adapt-every 1`、`fetch admission` 均同。该轮 gate/up 27.4–34.1 ms 噪声大、n=2，不能据此判性能。
+- 追加 4 轮（auto,explicit,explicit,auto）时主机大页分配失败：`large pages refused ... VirtualAlloc error 1450`（PORTABLE ok 但无大页）；按 QC 全部作废（4 次尝试均无效），未计入任何中位/结论。
+- **解除大页阻塞：** 采用上游 PR #9504（[pinned: commit the large-page arena in pieces](https://github.com/Niko1221/Strata/pull/9504)）的思路，`engine/src/core/pinned.cu` 的 Windows 大页 arena 从单次 50GB `VirtualAlloc(MEM_LARGE_PAGES)` 改为先 `MEM_RESERVE`、对齐 2MB 后按 512 MiB 分块 `MEM_COMMIT|MEM_LARGE_PAGES`；任一块失败即释放全部回退 4KB；另加 aligned→reservation-base 映射让 `release()` 正确 `VirtualFree`。重编后日志 `strata: large-page arena: committed 50295996416 B in 94 x 512 MiB pieces`，仍打印 `large pages (2097152 B)`，大页恢复（`bench-fn/largepage-probe6`）。
+- 恢复后用**同一 patched build** 的显式 profile（同 exe，保留 `STRATA_RDNA2_PERF=0` + `--pcie-frac 0.40`）对 auto 做 2×4 轮 ABBA：explicit 61.72 / 61.72 / 61.19 / 62.25（中位 61.72），auto 58.29 / 61.62 / 57.79 / 61.28（中位 59.79）。两个 auto 慢轮 gate/up 28.3–28.6 ms（正常 gate/up 的两轮 61.62 / 61.28；explicit gate/up 25.8–26.4 ms）；两臂 share 均 102/256、无 preset ON。噪声范围内没有 auto 惩罚的证据，也没有独立吞吐增益。
+- 结论：自动策略功能等价、保持 **opt-in**；主 `upstream0183.json` 仍用官方 0.1.83 + 显式设置，未把 auto 设为默认。chunk 大页补丁是 Windows 大页碎片兜底（本地小补丁，未上游化）。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
-`exp/fn-iq3s-upstream` 已建立并完成隔离 serve 冒烟与小型配对复核（§0.6）。后续可选：更长多轮/质量评测、正向小开关（B6_MMVQ_ROWS/Q80_ROWS1/FUSE_WAIT/FUSE_HITS）的正式 ABBA（`bench_readthrough.py flag`）、目标专属自动 PCIe/preset 策略。租约原型默认关闭且未移植。
+§0.6–0.7 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in 小补丁、分块大页补丁。下一步：扩大质量集/多轮长度，安静环境复测 auto 吞吐，或继续做目标专属策略；租约/RG 仍未移植，4 个开关仍不默认启用。

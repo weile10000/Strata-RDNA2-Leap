@@ -2,7 +2,7 @@
 
 ## 0. 先读哪些
 
-- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6（最新：上游锚定分支、serve 冒烟、配对复核）**；§0.3–0.5 是旧 fork 的历史实验。
+- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.7（最新：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略）**；§0.3–0.5 是旧 fork 的历史实验。
 - 当前工作树：`E:\Strata-leap-upstream`，分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` / `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`。
 - 旧分支档案：`E:\Strata-leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
 - 原始日志在各工作树的忽略目录 `bench-fn/`（未入库）。早期评估文档：`C:\Users\weile\Documents\deepseek-harness\default-workspace\Strata-RDNA2-Leap_迁移评估_Qwen3.8-Flash-Next-IQ3_S.md`（结论已被 §0.3–0.5 更新）。
@@ -10,12 +10,13 @@
 
 ## 1. 当前状态（exp/fn-iq3s-upstream）
 
-- 分支从官方 v0.2.33 干净树建立，只加文档/实验资产和 `.gitignore` 的 `/bench-fn/`。**未移植** fork 的 RG、租约、常驻/内核代码；engine/terminal 源码与 v0.2.33 一致。
+- 分支从官方 v0.2.33 干净树建立。除文档/实验资产和 `.gitignore` 的 `/bench-fn/` 外，有两处小补丁：`engine/src/program/generate.cpp` opt-in 自动策略（§0.7C，+40 行）和 `engine/src/core/pinned.cu` 分块大页提交（§0.7C，PR #9504 思路，+60/-）；**未移植** fork 的 RG、租约、常驻/内核代码，其余源码与 v0.2.33 一致。
 - 目标 profile：`experiments/fn_iq3s/upstream0183.json`（隔离 0.1.83 exe + `STRATA_RDNA2_PERF=0` + `STRATA_ADAPT_FETCH=1` + `--adapt-every 1 --pcie-frac 0.40`；其余强配置沿用旧 readthrough.json：route tail skip 0、rocBLAS tuning、HIP prompt f16、HC_Q8、PIN_BY_NEED=0、MTP spec4、int8 KV、262144 context 等）。旧 0.1.58 对照：`experiments/fn_iq3s/readthrough-0158.json`。
-- 复现脚本：`experiments/fn_iq3s/bench_readthrough.py`（pair/matrix/pcie/flag，QC + 重试）；`smoke_serve.py`；固定 75-token prompt；`run_upstream0183.cmd` / `run_readthrough_0158.cmd`；说明见 `experiments/fn_iq3s/README.md`。
+- 复现脚本：`experiments/fn_iq3s/bench_readthrough.py`（pair/matrix/pcie/flag，QC + 重试）；`smoke_serve.py`；`quality_multiturn.py`（8K 四轮质量）；`bench_auto_policy.py`；`build_fn_iq3s_upstream.cmd`；`upstream0183-auto.json`（patched 引擎 auto 策略）；固定 75-token prompt；`run_upstream0183.cmd` / `run_readthrough_0158.cmd`；说明见 `experiments/fn_iq3s/README.md`。
 - Terminal serve 冒烟（通过）：上游 Terminal 0.2.33（用 Control 0.1.58 Python）serve 成功；psutil 读回引擎子进程 env 含 `STRATA_RDNA2_PERF=0`；日志有 `cudaHostRegister PORTABLE ok; large pages (2097152 B)`、`session is up (engine 0.1.83)`，无 `RDNA2 perf preset ON`；短请求 HTTP 200 返回“正常”（22 generated / 58 prompt）。无残留 strata.exe。
 - 0.1.58 vs 0.1.83 小型配对（384 token，10 轮有效）：old 中位 63.48，new 中位 61.28 tok/s（-3.5%，小样本、有宿主噪声）；与上一轮“关预设约持平”一致，未见净增益。0.1.83 必须 `STRATA_RDNA2_PERF=0`，否则默认自动 RDNA2 预设约 28% 回退（§0.5）。
 - 旧 0.1.58 强配置历史结果：FETCH1 + adapt-every 1 + pcie-frac 0.40 约 62–65 tok/s（相对默认 50 左右提升）；非 bit-exact；审计 0 差异。见 §0.3–0.4。
+- §0.7 新结果：4 个正向开关 ABBA 均不显著（B6 +0.7% 均值、Q80 -2.0%、FUSE_WAIT -2.4%；FUSE_HITS 合并 8+8 +1.4%，p=0.335），**都不启用**。8K 四轮质量：新旧 × FETCH 开/关 4 配置全 4/4、答复逐字一致。auto 策略：`STRATA_FN_IQ3S_AUTO=1` 时自动关 preset 并默认 pcie-frac 0.40（显式仍优先），Terminal serve 冒烟通过。大页碎片 1450 用 pinned.cu 512MiB 分块提交补丁恢复（94 pieces）；同一 patched build 的 explicit vs auto 2×4 轮 ABBA：explicit 中位 61.72，auto 59.79（2 个 auto 慢轮 gate/up 28.3–28.6；正常 gate/up 两轮 61.62/61.28）→ 噪声范围内无惩罚证据；share 均 102/256。主 profile 仍用官方 0.1.83 + 显式设置，auto 保持 opt-in。
 
 ## 2. 不要做 / 约束
 
@@ -25,9 +26,11 @@
 - 后台基准结束确认 `Get-Process strata` 无残留；`bench_readthrough.py` 每轮记录 `leftover_strata`。
 - 不把 bench-fn 日志提交；它已在 `.gitignore`。
 
-## 3. 下一步可选实验
+## 3. 下一步
 
-1. 正向小开关正式 ABBA：`bench_readthrough.py flag --env STRATA_B6_MMVQ_ROWS=1`（Q80/FUSE_WAIT/FUSE_HITS 同）；不加 SH_STREAM/SIDE_MIXER=2/HIP_MMVQ_IL/GR_RDNA。没有稳定收益不加。
-2. 更长多轮/质量评测（读穿非 bit-exact），固定问题集对比。
-3. 目标专属自动 PCIe / 负 preset 规避策略（在 0.1.83 上游分支上做小补丁）。
+1. auto 策略：同 patched build explicit vs auto 2×4 轮已完成（中位 61.72 vs 59.79；慢轮 gate/up 28.3–28.6，正常轮 61.62/61.28 与 explicit 同档）。要下定论仍需安静环境更大样本。
+2. 扩大质量评测集/更长多轮；目前只有 8K 四轮固定集。
+3. 4 个开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不要默认启用；若再测需新证据。
 4. 若继续做上游升级，保持 `exp/fn-iq3s-upstream` 小增量，方便 rebase。
+
+**大页注意：** 13:32 起出现 `large pages refused ... VirtualAlloc error 1450`；已加 `pinned.cu` 512MiB 分块提交补丁恢复大页（`strata: large-page arena: committed 50295996416 B in 94 x 512 MiB pieces` + `large pages (2097152 B)`）。后续有效轮仍必须检查 `large pages (2097152 B)`；chunk 补丁是本地小补丁，未上游化。

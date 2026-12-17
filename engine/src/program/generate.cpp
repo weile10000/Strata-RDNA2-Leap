@@ -251,6 +251,7 @@ bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
 #include <array>
 #include <chrono>
 #include <algorithm>
+#include <cctype>
 #include <memory>
 #include <iostream>
 #include <functional>
@@ -1464,6 +1465,36 @@ struct Options {
     int32_t loop_cd_think_end = 248069;    ///< --loop-cd-think-ids START END (</think>, default Qwen3.8-Flash-Next)
 #endif
 };
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+// exp/fn-iq3s-upstream: target-specific opt-in auto policy for Qwen3.8-Flash-Next IQ3_S on discrete RDNA2.
+// STRATA_FN_IQ3S_AUTO=1: if this is the Flash-Next build, the native/pack names identify IQ3_S, and the
+// primary card is gfx103x, the RDNA2 perf preset is not enabled and --pcie-frac defaults to 0.40.
+// An explicit STRATA_RDNA2_PERF or --pcie-frac still wins. Other targets and the default (unset) are unchanged.
+static bool fn_iq3s_auto_target(const Options& o, int primary_device) {
+    const char* e = std::getenv("STRATA_FN_IQ3S_AUTO");
+    if (e == nullptr || e[0] == '\0' || std::atoi(e) == 0) return false;
+    if (std::strcmp(strata::core::kGeometryName, "flash_next") != 0) return false;
+    const strata::core::ModelGeometry& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2560 || g.n_layers != 48 || g.n_expert != 512 || g.n_expert_used != 10) return false;
+    auto lower = [](std::string s) {
+        for (char& c : s) c = (char) std::tolower((unsigned char) c);
+        return s;
+    };
+    const std::string native = lower(o.native_preset);
+    const std::string pack = lower(o.pack);
+    const bool target_name = native.find("qwen3.8-flash-next") != std::string::npos &&
+                             native.find("iq3_s") != std::string::npos;
+    const bool target_pack = pack.find("iq3_s") != std::string::npos;
+    if (!target_name && !target_pack) return false;
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, primary_device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return !p.integrated && p.warpSize == 32 && strata::kernels::gfx_arch_is_gfx103x(p.gcnArchName);
+}
+#endif
 
 void usage() {
     std::fprintf(stderr,
@@ -5429,7 +5460,12 @@ int main(int argc, char** argv) {
     // on an RX 6700 XT (gfx1031, Qwen4-35B-A3B GSQ-RCO-IQ2_S): each of its 9 settings alone and all 9 together give the same greedy tokens
     // as without them.  =1: the whole preset, STRATA_GR_RDNA=1 included (it changes the answer: opt-in).  =0 (or STRATA_DEFAULTS=026): none.
     // A setting already in the environment is left as it is.
+    const bool fn_iq3s_auto = fn_iq3s_auto_target(o, primary_device);
     const char* rdna2_perf = std::getenv("STRATA_RDNA2_PERF");
+    if (fn_iq3s_auto && (rdna2_perf == nullptr || rdna2_perf[0] == '\0')) {
+        rdna2_perf = "0";
+        std::fprintf(stderr, "strata: FN IQ3_S auto policy: RDNA2 perf preset OFF (STRATA_RDNA2_PERF=0)\n");
+    }
     const bool rdna2_full = rdna2_perf != nullptr && rdna2_perf[0] != '\0' && std::atoi(rdna2_perf) != 0;
     const bool rdna2_default = (rdna2_perf == nullptr || rdna2_perf[0] == '\0') && !strata::qwen_defaults_026();
     if (rdna2_full || rdna2_default) {
@@ -5483,6 +5519,10 @@ int main(int argc, char** argv) {
     if (strata::core::rdna23_active_for(primary_device) && !strata::core::rdna23_exact() &&
         o.pcie_frac < 0.0 && !g_deterministic && std::getenv("STRATA_RDNA23_KEEP_PCIE") == nullptr) {
         o.pcie_frac = 0.0;
+    }
+    if (fn_iq3s_auto && o.pcie_frac < 0.0) {
+        o.pcie_frac = 0.40;
+        std::fprintf(stderr, "strata generate: FN IQ3_S auto policy: --pcie-frac 0.40 (target default; explicit --pcie-frac wins)\n");
     }
 #endif
     const bool pcie_given = o.pcie_frac >= 0.0;
