@@ -482,6 +482,29 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
   - 调试（都修了）：初版输出 263/315 错 → 补 threadfence + 把漏传的 gate2/up2 传进 claim2 kernel（之前 miss tile 写进 hit scratch 同一 entry 索引）。修后 64-token 输出 315 逐字一致。
   - **结果无净收益**：64-token claim 49.39 vs ready 49.36 tok/s；同轮 T4 profile claim 54.65 vs ready 54.59 ms；waitB 33.02→35.33（+2.30）、copy+combine 2.48→0.16 —— miss gate/up 的 ~2.3 ms 整体搬进 claim kernel、没被重叠掉。判断：copy 已在 PCIe 带宽上限，再塞 ~600 个 tile（block 时隙 ~40%）会压低 copy 带宽；claim1 的 hit mix（600 tiles）已是这步的收益上限。默认关，代码作为 opt-in 保留。
 
+## 0.22 剩余候选核查 + 「整层常驻/融合之前」计划（2026-12-17 晚，HEAD fa30e9c89）
+
+按 §0.9D 第 6–9 项逐项查了源码/参考树，结论如下（只列还没做的）：
+
+| 项 | 现状（查过的证据） | 未做部分 / 是否值得 |
+|---|---|---|
+| **Knapsack 目标专属 expert profile** | **未做**。现用 `E:\Strata-0225\data\expert-profile.bin` 是 STRP v1、48×512、24576 ranked 的 FN 形状表（`want=n_ranked=24576`，2026-11-05），但它只是 shipped/频率排名；本分支 `terminal/tools/make_profile.py` 还是 v0.2.33 版（6.7 KB，无 knapsack）。Qwen4 的 `E:\Strata-0225\terminal\tools\make_profile.py` 是 #8213 版（15.2 KB：按 `hits / layer_bytes` 密度排序，`STRATA_PROFILE_KNAPSACK`、`--model`/`--layer-bytes`），`expert_cache.cpp rank_learned_profile(..., layer_bytes)` 也多了 knapsack 分支（`STRATA_PROFILE_KNAPSACK=0` 可关）。路由 trace 用本分支已有的 `--dump-routing FILE`。 | FN 的 per-layer blob_bytes 有 **7 档 1,510,400–2,662,400 B（1.76×，Qwen4 只有 1.25×）**：1510400×5、1715200×3、1868800×1、1971200×15、2176000×14、2329600×9、2662400×1（`native_experts.txt`）。**值得做，最高优先**：移植 knapsack 排序（或先 bench-fn 小脚本），用目标 prompt 的 trace 出新 profile；它同时改 base 与 resident 臂的初始 fill，用同配置 ABBA 比较。 |
+| **槽位/预算** | 部分已做（§0.21）：`--vram-reserve-mib` 1600→400 给 2918→3487 槽；reserve400 同配置 384 ABBA base 65.78 / claim 53.10（−19.3%），未写进 canonical profile。当前初始 fill 的**每层槽数 29–78 不均**。 | 未测：`--expert-cache-per-layer`（单 flag，每层自己的槽）**便宜值得试**；`--kv-resident` 32768→20480 只腾约 (32768−20480)×1056 B×12 QSA≈155 MB→约 75 槽，低预期；`--kv k8v4` 旧测持平不重做；`--adapt-swaps` 在 fn resident 路径 adaptive tier 本就关掉（无关）。 |
+| **adaptive overlap** | **未做，且不该做**：`adapt_overlap()`（generate.cpp:2603）在 `_WIN32 && STRATA_USE_HIP` 被 `win_hip_risky_decide` 拒绝，除非 `STRATA_WIN_HIP_RISKY=1`（当年 gfx1030 有 GPU fault+display timeout 记录）。更关键：`STRATA_FN_RESIDENT` 的 fn_ok 路径把 adaptive tier 关掉（usage 空、fetch_admit 不跑、无 host loop）→ 它对 resident 臂**不适用**，只可能让 base 臂更快（相对目标更差）。 | 跳过。FN 自己的 overlap 已在 §0.20 做（claim/mix）。 |
+| **micro-PR 3 项** | **未做**。Qwen4 的三项（#7796 GDN n=2048 展开 / #7841 αβ tiling / #7834 Q8 HC stage-once）是为 q4_lite 2048 写的；本分支没有对 2560 的对应实现（`q4lite/q4_gdn.cu`、`q4_hc.cu` 是 Qwen4 q4_lite 专用，FN 走 native GDN/HC）。 | 需按上游 diff 把 2048 常量/展开改到 FN 2560；先估上限：T4 账本 GDN 段 qkv gemv 2.59 + z 1.56 + rec 0.60 + out-proj 1.50 + ab 0.27 ≈ 6.5 ms/窗（hc up/down 另 ~2.5 ms）。**有上限但中等成本**：先挑 1 个收益可测的做（先 #7841 αβ tiling / #7796 2560 展开）。 |
+| **DENSE_I8 移植** | **未做**。本分支只有 CUDA `dense_i8_tc.cu`；参考 `E:\Strata-leap-ng\engine\src\prefill\dense_i8.cu` 是完整 RDNA2 W8A8 dense prompt GEMM（`STRATA_DENSE_I8=1` + ROT/QV2/UPMIX 等，文件注释说在 Flash-Next dense 形状实测 63–80 TOPS，1.79× tuned FP16 rocBLAS），**只改 prefill**。 | 移植 `prefill/dense_i8.cu` + prefill gemm 接线；不影响 decode tok/s：384-token 测只有 75 prompt token（prefill ≈1.4 s/请求），只有长 prompt 场景才有值 → **低优先**。 |
+
+**整层常驻 / 融合之前的计划（按性价比序）**
+
+1. **Knapsack 目标专属 expert profile（+ static hot pin 变体）**：`--dump-routing` 采 2–3 条目标 prompt（`prompt_long_code` + 一条中文/对话）的路由 trace → 按 FN 的 per-layer blob_bytes 做 hits/MiB 排序（端口 #8213 的 `make_profile.py` knapsack，不改 canonical）→ 64-token 对拍 + T4 + 同配置 384 ABBA。可选叠加 §0.19 模拟的 LRU+pin40（+2–4 点，−1.5–2.5 ms，本分支**还没实现**）：device 表写 per-layer top-K 并让 plan 的 victim 排除 pinned；用 Knapsack 出来的 top 集直接做 pin 更省事。
+2. **`--expert-cache-per-layer` 单 flag 试**（可能把 29–78 的层间槽位不均拉平）；和 Knapsack 同槽位预算（reserve 400：3487 槽）比较。
+3. **micro-PR 里挑 1 项做 FN 2560 重做**（按 GDN 段 6.5 ms/窗 的上限，先 #7841 αβ tiling / #7796 unroll；#7834 Q8 HC stage-once）；做完仍用 64-token 对拍 + 384 ABBA。
+4. **DENSE_I8（RDNA2 prefill）** 只在有长 prompt 目标时做；不影响 decode。
+5. **跳过 adaptive overlap**（win_hip 拒绝 + fn 路径不适用，只涨 base）。
+6. 以上做完/判负后才是 **FN 整层常驻/持久 kernel、H2(2560) 融合**（非专家 18.1 ms/窗的 launch 开销，是大工程）。
+
+注：静态热集 pin/LFU（§0.19 模拟 LRU+pin40 61.8% vs 58.9%）也在上面第 1 项旁边，仍未实现。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。

@@ -50,6 +50,8 @@
 4. `STRATA_IQ_PREFETCH=4096` 无益；`--pool-tasks 36`、`--host-core sibling` 无稳定收益（§0.15）；`--draft-vocab en` 只对英文/code +3.8%、中文 −22.1%，仅条件候选，不可全局默认。
 5. `--spec 6/8` 均已测负（§0.15）。**下一步：Knapsack 目标专属 expert profile → 槽位/预算 → adaptive overlap → micro-PR / DENSE_I8 移植 → FN 整层常驻 / H2。**
 6. §0.16–0.19 已做：FN Q8 sideways（opt-in 无益）、FN 六格式多列内核（opt-in −2%）、FN all-experts pinned-RAM resident plan + 设备侧 RT LRU（`STRATA_FN_RESIDENT=1`，384 ABBA −32%）；**§0.19 修好 plan kernel（12.7→1.14 ms，−22.6% 仍负）、两流 overlap 失败（hit grouped 被 copy kernel 拖慢 9×）**。下一步：同 kernel copy-block overlap 或整层 work-claiming 常驻程序（非专家 18.1 ms 的 launch 开销）或更大 slot 预算；命中率 58.9%，纯策略上限 Belady 73.2%。
+7. **§0.22 核查（整层常驻/融合之前）**：仍未做、按性价比：① **Knapsack 目标专属 expert profile**（现 `E:\Strata-0225\data\expert-profile.bin` 只是 48×512 频率排名表；Qwen4 #8213 的 hits/MiB knapsack 在 `E:\Strata-0225\terminal\tools\make_profile.py`，本分支 make_profile.py 没有；FN 层 blob 7 档 1.51–2.66 MB（1.76×）更异构；用 `--dump-routing` trace）② `--expert-cache-per-layer` 单 flag 便宜试 ③ micro-PR 挑 1 项做 FN 2560 重做（GDN 段 ~6.5 ms/窗）④ DENSE_I8（RDNA2 `E:\Strata-leap-ng\engine\src\prefill\dense_i8.cu`）只对长 prefill，低优先 ⑤ **跳过 adaptive overlap**（Windows HIP refuse；fn_ok 路径 adaptive tier 已关，只涨 base）。之后才是整层常驻/融合；静态热集 pin/LFU 仍未实现。
+
 
 **已重测后不优先**：DFlash2 及其 draft-conf/spec6/selq4/block-input/fallback-none 组合（§0.9，0.1.83 同 build −8.2%）。**不适用 Qwen4 项**：k8v4（IQ3_S 持平）、DQ（未移植）、`STRATA_SIDE`、`STRATA_PF_DF`。auto 策略小样本噪声大、4 个正向开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不启用、扩大质量评测集与安静环境复测仍待做；若继续做上游升级保持 `exp/fn-iq3s-upstream` 小增量。
 
