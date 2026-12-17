@@ -7,7 +7,7 @@ RX 6800 XT (gfx1030, Windows HIP), anchored directly on official Strata `v0.2.33
 ## Files
 
 - `upstream0183.json` — target profile: isolated official engine 0.1.83 from
-  `E:\Strata-upstream-probe\artifacts\engine0183\strata.exe`, `STRATA_RDNA2_PERF=0`,
+  `E:\Strata\upstream-probe\artifacts\engine0183\strata.exe`, `STRATA_RDNA2_PERF=0`,
   `STRATA_ADAPT_FETCH=1`, `--adapt-every 1`, `--pcie-frac 0.40` and the rest of the
   verified read-through strong config (MTP spec4, int8 KV, 262144 context, ...).
 - `readthrough-0158.json` — the old official 0.1.58 control profile, same args/env
@@ -37,7 +37,7 @@ RX 6800 XT (gfx1030, Windows HIP), anchored directly on official Strata `v0.2.33
 
 ## Reproduce
 
-Run from the repository root (`E:\Strata-leap-upstream`). Use the installed Control
+Run from the repository root (`E:\Strata\leap-upstream`). Use the installed Control
 Python (it has the Terminal server dependencies); bench_readthrough.py itself only
 needs the standard library.
 
@@ -91,7 +91,7 @@ process (default 4 attempts) and excluded from medians. Each record includes
 
 ## Guard rails
 
-Never modify `E:\Strata-0225`, the official 0.1.58 binary/profile, `E:\Strata-data` or
-Qwen4 q4_lite. The 0.1.83 engine exists only under `E:\Strata-upstream-probe\artifacts`.
+Never modify `E:\Strata\0225`, the official 0.1.58 binary/profile, `E:\Strata-data` or
+Qwen4 q4_lite. The 0.1.83 engine exists only under `E:\Strata\upstream-probe\artifacts`.
 Do not port the old fork's RG / lease / resident code here without per-item validation.
 `bench-fn/` is ignored by git (logs stay local).

@@ -8,7 +8,7 @@
     "--ple-gguf",
     "E:\\Strata-data\\models\\sc117-iq3s\\Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00002-of-00002.gguf",
     "--expert-profile",
-    "E:\\Strata-0225\\data\\expert-profile.bin",
+    "E:\\Strata\\0225\\data\\expert-profile.bin",
     "--expert-cache",
     "auto",
     "--spec",
@@ -32,17 +32,17 @@
     "--pcie-frac",
     "0.40"
   ],
-  "cwd": "E:\\Strata-leap-upstream",
+  "cwd": "E:\\Strata\\leap-upstream",
   "tokenizer": "E:\\Strata-data\\packs\\sc117_iq3_s\\tokenizer",
   "model_name": "qwen3.8-flash-next-iq3s-abliterated",
-  "log": "E:\\Strata-leap-upstream\\bench-fn\\readthrough-0158.log",
+  "log": "E:\\Strata\\leap-upstream\\bench-fn\\readthrough-0158.log",
   "lib_dirs": [
     "C:\\Users\\weile\\AppData\\Local\\Strata\\components\\engine\\0.1.58-windows-x86_64-hip-rdna2\\rocm\\bin"
   ],
   "backend": "hip",
   "env": {
     "STRATA_ROUTE_TAIL_SKIP": "0",
-    "STRATA_ROCBLAS_TUNING": "E:\\Strata-0225\\rocblas-tables-flash",
+    "STRATA_ROCBLAS_TUNING": "E:\\Strata\\0225\\rocblas-tables-flash",
     "STRATA_HIP_PROMPT_F16": "1",
     "STRATA_HC_Q8": "1",
     "STRATA_ADAPT_FETCH": "1",

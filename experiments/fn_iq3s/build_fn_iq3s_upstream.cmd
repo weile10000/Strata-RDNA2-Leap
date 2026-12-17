@@ -1,7 +1,7 @@
 @echo off
 call "E:\Tools\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
-set "ROCM_ROOT=E:/Strata-0225/.rocm-win/Lib/site-packages/_rocm_sdk_devel"
-"E:\Tools\dev\cmake\bin\cmake.exe" -S "E:\Strata-leap-upstream\engine" -B "E:\Strata-leap-upstream\build-fn-iq3s" -G Ninja ^
+set "ROCM_ROOT=E:/Strata/0225/.rocm-win/Lib/site-packages/_rocm_sdk_devel"
+"E:\Tools\dev\cmake\bin\cmake.exe" -S "E:\Strata\leap-upstream\engine" -B "E:\Strata\leap-upstream\build-fn-iq3s" -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_MAKE_PROGRAM="E:/Tools/dev/ninja/ninja.exe" ^
   -DCMAKE_C_COMPILER="%ROCM_ROOT%/lib/llvm/bin/clang.exe" ^
@@ -23,5 +23,5 @@ set "ROCM_ROOT=E:/Strata-0225/.rocm-win/Lib/site-packages/_rocm_sdk_devel"
   -DSTRATA_BUILD_TESTS=OFF ^
   -DSTRATA_BUILD_SPLIT=OFF
 if errorlevel 1 exit /b %errorlevel%
-"E:\Tools\dev\cmake\bin\cmake.exe" --build "E:\Strata-leap-upstream\build-fn-iq3s" --target strata -j 12
+"E:\Tools\dev\cmake\bin\cmake.exe" --build "E:\Strata\leap-upstream\build-fn-iq3s" --target strata -j 12
 exit /b %errorlevel%

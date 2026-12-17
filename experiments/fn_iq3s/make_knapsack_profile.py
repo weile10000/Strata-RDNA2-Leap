@@ -1,6 +1,6 @@
 import collections, struct
 from pathlib import Path
-ROOT = Path(r'E:\Strata-leap-upstream')
+ROOT = Path(r'E:\Strata\leap-upstream')
 rt = (ROOT/'bench-fn'/'route-base.txt').read_text().splitlines()
 nl, ne = 48, 512
 by = collections.defaultdict(list); freq = collections.Counter(); winhit = collections.Counter()
@@ -14,7 +14,7 @@ lb=[]
 for ln in Path(r'E:\Strata-data\packs\sc117_iq3_s\native_experts.txt').read_text().splitlines():
     if ln.startswith('#') or not ln.strip(): continue
     lb.append(int(ln.split()[4]))
-old = Path(r'E:\Strata-0225\data\expert-profile.bin').read_bytes()
+old = Path(r'E:\Strata\0225\data\expert-profile.bin').read_bytes()
 n_old = struct.unpack_from('<I', old, 20)[0]
 oldpairs = [struct.unpack_from('<HH', old, 24+4*i) for i in range(n_old)]
 base_rank = {p:i for i,p in enumerate(oldpairs)}

@@ -2,7 +2,7 @@
 
 历史分支：`exp/fn-iq3s-leap`（基线 `rx6800xt-leap-r3-final` / `3f2929b`，Qwen4-Leap 档案）。
 当前分支：`exp/fn-iq3s-upstream`（直接锚定官方 tag `v0.2.33` / `4f07a6b`；本轮验证见 §0.6）。
-目标：先验证最小核心“IQ3_S 专用常驻 MoE / `lp2` + `RR=2` + `RT=1` + MTP”，再按剖析结果追加优化；生产 `E:\Strata-0225`、官方 `0.1.58`、`E:\Strata-data` 保持不写。
+目标：先验证最小核心“IQ3_S 专用常驻 MoE / `lp2` + `RR=2` + `RT=1` + MTP”，再按剖析结果追加优化；生产 `E:\Strata\0225`、官方 `0.1.58`、`E:\Strata-data` 保持不写。
 
 > **2026-12-17 关键转向：** 实测发现官方 `0.1.58` 与 `0.1.73` 中已有的通用读穿式准入 `STRATA_ADAPT_FETCH=1`（把 PCIe 缺失专家在取数时直接写入 VRAM 常驻槽，遵循热度/驻留差值的准入阈值）在 IQ3_S 上直接有效，并可用 `--adapt-every 1` 加快自适应 tier 的冷启动收敛。这比新写 `lp2` 内核成本低得多，应优先把它作为“RT 原理的最小可行实现”。自定义 `lp2/RR/RT` 重写暂缓，等待是否继续的决策。
 
@@ -140,8 +140,8 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 ### 官方来源与隔离评测件
 
 - 上游官方仓库 `https://github.com/Niko1221/Strata`：v0.2.33（tag `v0.2.33` -> `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`，2026-12-16），Release 带 app0.2.33 / Control0.1.83 / engine0.1.83。
-- 官方包 `strata-engine-0.1.83-windows-x86_64-hip-rdna2.tar.gz`（185,541,558 B，archs gfx1030/31/32）已下载并解压到隔离目录 `E:\Strata-upstream-probe\artifacts\engine0183\`，**未安装、未替换** `E:\Strata-0225` 的官方 0.1.58。
-- 上游只读探针在 `E:\Strata-upstream-probe`（部分克隆，origin/main 已更新到 `4f07a6b`）；`bench-fn\official0183\`、`official0183-perf\`、`rdna2-flags\`、`rdna2-combo\`、`rt-routewin\` 保存本轮原始日志/脚本。
+- 官方包 `strata-engine-0.1.83-windows-x86_64-hip-rdna2.tar.gz`（185,541,558 B，archs gfx1030/31/32）已下载并解压到隔离目录 `E:\Strata\upstream-probe\artifacts\engine0183\`，**未安装、未替换** `E:\Strata\0225` 的官方 0.1.58。
+- 上游只读探针在 `E:\Strata\upstream-probe`（部分克隆，origin/main 已更新到 `4f07a6b`）；`bench-fn\official0183\`、`official0183-perf\`、`rdna2-flags\`、`rdna2-combo\`、`rt-routewin\` 保存本轮原始日志/脚本。
 
 ### 本机 IQ3_S 实测（同一强配置：官方 exe、MTP spec4、int8 KV、FETCH=1、adapt-every1、pcie-frac0.40，384 token 贪心）
 
@@ -187,7 +187,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 1. **不对现有 `exp/fn-iq3s-leap` 做字面 git rebase 到上游 main。** fork 历史根 `4b33305` 是 isolated copy，不是上游提交；master含17个fork内提交，上游main(v0.2.33) 5708个可达提交且与fork无共同祖先，上游也不存在 `rdna_prog*.cuh`/`rdna_gemm.cu` 等定制文件。直接rebase等于重放整个孤立快照，冲突大且会危及已验证 Qwen4 Leap 路径。
 2. **保留当前分支作为 Qwen4-Leap 实验档案/回退。** 最新代码提交 `d9c9dc2`：只含FN安全门、RT租约 opt-in 原型和文档/profile；不删除。
 3. **下一步新建 `exp/fn-iq3s-upstream`，基线直接取官方 `v0.2.33` / `4f07a6b`。** 只移植文档、基准脚本、独立 profile 和必要的小改动；目标 profile 明确 `STRATA_RDNA2_PERF=0`，保留 `STRATA_ADAPT_FETCH=1 --adapt-every1 --pcie-frac0.40`。该分支以后 rebase 上游只重放很小增量。该分支已于 2026-12-17 下午创建并验证（§0.6）。
-4. 生产 `E:\Strata-0225` 原 profile、官方0.1.58二进制、`E:\Strata-data` 与 Qwen4 q4_lite 继续不动；官方0.1.83只在隔离目录。
+4. 生产 `E:\Strata\0225` 原 profile、官方0.1.58二进制、`E:\Strata-data` 与 Qwen4 q4_lite 继续不动；官方0.1.83只在隔离目录。
 
 ## 0.6 上游锚定分支 exp/fn-iq3s-upstream（2026-12-17 下午）
 
@@ -195,14 +195,14 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 > 旧 §0.3–0.5 提到的 `experiments/fn_iq3s/readthrough.json` / `run_readthrough.cmd` 是旧分支档案文件名；本分支对应的旧 0.1.58 对照为 `readthrough-0158.json` / `run_readthrough_0158.cmd`，目标为 `upstream0183.json` / `run_upstream0183.cmd`。
 
-- 分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` → `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`；独立 worktree `E:\Strata-leap-upstream`。在 fork 仓库中 `git fetch upstream tag v0.2.33` 取得完整上游对象后建分支。旧分支 `exp/fn-iq3s-leap`（`E:\Strata-leap-round3`）原样保留为 Qwen4-Leap 档案。
+- 分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` → `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`；独立 worktree `E:\Strata\leap-upstream`。在 fork 仓库中 `git fetch upstream tag v0.2.33` 取得完整上游对象后建分支。旧分支 `exp/fn-iq3s-leap`（`E:\Strata\leap-round3`）原样保留为 Qwen4-Leap 档案。
 - 上游树只增加文档/实验资产：本文件、`docs/FN_IQ3S_HANDOFF.md`、`experiments/fn_iq3s/*`，以及 `.gitignore` 的 `/bench-fn/`。**没有移植** fork 的 `rdna_mmvq.cu` / `rdna_gemm.cu` 安全门、RG、`STRATA_ADAPT_FETCH_LEASE` 租约或常驻/内核改动；§0.6 时 engine、terminal 源码与 v0.2.33 相同（§0.7 另加两处小补丁：generate.cpp 自动策略、pinned.cu 分块大页）。
-- 独立 profile：`experiments/fn_iq3s/upstream0183.json`（目标，隔离 `E:\Strata-upstream-probe\artifacts\engine0183\strata.exe`）与 `experiments/fn_iq3s/readthrough-0158.json`（旧 0.1.58 对照）。两者沿用 §0.3–0.4 强配置：`STRATA_ADAPT_FETCH=1`、`--adapt-every 1`、`--pcie-frac 0.40`、`STRATA_ROUTE_TAIL_SKIP=0`、`STRATA_ROCBLAS_TUNING=E:\Strata-0225\rocblas-tables-flash`、`STRATA_HIP_PROMPT_F16=1`、`STRATA_HC_Q8=1`、`STRATA_PIN_BY_NEED=0`、MTP spec4、int8 KV、262144 context 等；目标 profile 额外设 `STRATA_RDNA2_PERF=0`。
+- 独立 profile：`experiments/fn_iq3s/upstream0183.json`（目标，隔离 `E:\Strata\upstream-probe\artifacts\engine0183\strata.exe`）与 `experiments/fn_iq3s/readthrough-0158.json`（旧 0.1.58 对照）。两者沿用 §0.3–0.4 强配置：`STRATA_ADAPT_FETCH=1`、`--adapt-every 1`、`--pcie-frac 0.40`、`STRATA_ROUTE_TAIL_SKIP=0`、`STRATA_ROCBLAS_TUNING=E:\Strata\0225\rocblas-tables-flash`、`STRATA_HIP_PROMPT_F16=1`、`STRATA_HC_Q8=1`、`STRATA_PIN_BY_NEED=0`、MTP spec4、int8 KV、262144 context 等；目标 profile 额外设 `STRATA_RDNA2_PERF=0`。
 - 复现脚本：`experiments/fn_iq3s/bench_readthrough.py`（`pair` / `matrix` / `pcie` / `flag`，内置锁页 QC、自动重试、0.1.83 preset 断言）；`experiments/fn_iq3s/smoke_serve.py`（Terminal serve 冒烟）；固定 75-token 的 `prompt_long_code.txt`。启动器 `run_upstream0183.cmd` / `run_readthrough_0158.cmd`。
 
 ### Terminal serve 隔离冒烟（通过）
 
-- 启动：官方 Control 0.1.58 Python + 上游 Terminal 0.2.33 `terminal/strata.py serve --profile experiments/fn_iq3s/upstream0183.json --port 8090 --ready-file ...`；`serve --plan` 通过。没有改动 `E:\Strata-0225` 的原 profile/二进制。
+- 启动：官方 Control 0.1.58 Python + 上游 Terminal 0.2.33 `terminal/strata.py serve --profile experiments/fn_iq3s/upstream0183.json --port 8090 --ready-file ...`；`serve --plan` 通过。没有改动 `E:\Strata\0225` 的原 profile/二进制。
 - 运行中通过 `psutil.Process.environ()` 读回引擎子进程环境：`STRATA_RDNA2_PERF=0`、`STRATA_ADAPT_FETCH=1`、`STRATA_PIN_BY_NEED=0` 等；`engine started` 行含 `--adapt-every 1 --pcie-frac 0.40`。
 - 日志（`bench-fn/serve-upstream0183.log`）：`expert arena: cudaHostRegister PORTABLE ok; large pages (2097152 B)`，`session is up (engine 0.1.83)`；**无** `RDNA2 perf preset ON`，**无** `cudaHostRegister of the whole arena FAILED`。
 - 短请求（`请只回复两个字：正常`，`max_tokens 64`）：HTTP 200，返回 `正常`（finish_reason stop，22 generated，58 prompt）；serve 日志 `prompt 58 tokens ... 22 generated in 430 ms (51.1 tok/s)`、`decode expert cache hit rate: 75.9%`。请求后停服，确认无残留 `strata.exe`。证据 JSON：`bench-fn/serve-smoke-0183.json`（忽略目录，未入库）。
@@ -263,7 +263,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 ## 0.8 早期 Qwen4 台阶（70–80→~104）复盘与 IQ3_S 探索排序（2026-12-17 晚）
 
-前一版优化方向只围绕 Round3 的 `104.40→168.9`，漏掉了 104 之前 Round1/2 与更早调优已带来的 70–80→~104 台阶。补记来源（本机 Qwen4 原记录，不在本仓库）：`F:\本地大模型优化\docs\第一轮移植验收报告.md`、`第二轮实验验收与技术报告.md`、`第三轮优化方案与意见.md`，以及 `E:\Strata-0225\Qwen4-35B-A3B-部署与调优.md`。
+前一版优化方向只围绕 Round3 的 `104.40→168.9`，漏掉了 104 之前 Round1/2 与更早调优已带来的 70–80→~104 台阶。补记来源（本机 Qwen4 原记录，不在本仓库）：`F:\本地大模型优化\docs\第一轮移植验收报告.md`、`第二轮实验验收与技术报告.md`、`第三轮优化方案与意见.md`，以及 `E:\Strata\0225\Qwen4-35B-A3B-部署与调优.md`。
 
 ### A. 早期台阶的构成（Qwen4，q4_lite；各数字不可相加）
 
@@ -311,7 +311,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 ### A. 旧测试与新版的上游参考
 
-- 旧记录（`E:\Strata-0225\交接文档.md` §18.17，2026-11-08，0.1.58 时代）：MTP 49.0/41.3，DFlash2 单独 47.5/38.9，DFlash2+MTP 兜底 45.7/39.8 tok/s；当时用 `--spec 4 --spec-min-p 0.5` 的 IQ3_S profile、没有今天的 DFlash2 推荐 flags。
+- 旧记录（`E:\Strata\0225\交接文档.md` §18.17，2026-11-08，0.1.58 时代）：MTP 49.0/41.3，DFlash2 单独 47.5/38.9，DFlash2+MTP 兜底 45.7/39.8 tok/s；当时用 `--spec 4 --spec-min-p 0.5` 的 IQ3_S profile、没有今天的 DFlash2 推荐 flags。
 - 包不是新因素：旧 `qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack`（339,694,592 B，SHA 4df2e5ab…c664c）与 0.1.83 `drafting.py` 的 `TUNED_NAME/TUNED_BYTES/TUNED_SHA256` 一致（Strata tuned、Q4_0 selector）。新版变化在引擎与推荐参数。
 - 0.1.83 Terminal `drafting.py` 给 DFlash2 的配方：`--draft dflash2 --draft-model <tuned selq4> --draft-fallback none --mtp-draft-vocab <file> --spec 6 --draft-conf <slot 分档>`；`--draft-conf` 档位 `≥12000→0.35, ≥7500→0.5, ≥3000→0.7, else→0.8`（按 drafter 开启后的引擎槽位数）。DFlash2 单独不加载 MTP 层：日志 drafter 626 MiB、selector Q4_0 省约 174 MiB；MTP 日志 1049 MiB。
 - 上游对 **Qwen4** 的 gfx103x 仍记 DFlash2 比 MTP 慢（`drafting.py` `QWEN4_HIP_DF2_CLASSES` 注释），但那是 Qwen4 / `QWEN4_SLOWER_ARCHS` 的矩阵，不能套给 Flash-Next IQ3_S。新 Terminal 对 FN + HIP gfx1030 不在 `AUTO_MTP` 例外（只有 hip gfx1201）也不在 `AUTO_MTP_FASTER`（只有 cuda sm86），即 `choice_of` 在 FN Auto 会选 DFlash2；旧 §0.5 的「Auto 仍是 MTP on RX6000」不能再当结论。
@@ -392,7 +392,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 ## 0.13 重启后干净态：`--draft-vocab en` 正向 +3.8%（候选）
 
-- 条件同 §0.12 健康态：patched 0.1.83 build + `upstream0183-auto.json`，在 flag 臂追加 `--mtp-draft-vocab E:/Strata-leap-upstream/terminal/data/draft_vocab_en.bin`（上游自带 en 子集；`--mtp` 仍指 rt）。384-token prompt_long_code。2×4 ABBA：块1 `base,flag,flag,base`、块2 `flag,base,base,flag`。
+- 条件同 §0.12 健康态：patched 0.1.83 build + `upstream0183-auto.json`，在 flag 臂追加 `--mtp-draft-vocab E:/Strata/leap-upstream/terminal/data/draft_vocab_en.bin`（上游自带 en 子集；`--mtp` 仍指 rt）。384-token prompt_long_code。2×4 ABBA：块1 `base,flag,flag,base`、块2 `flag,base,base,flag`。
 - **结果**：base 66.49 / 66.84 + 63.34 / 64.29（**中位 65.39**，均值 65.24）；flag 68.96 / 67.81 + 67.60 / 67.94（**中位 67.88**，均值 68.08）→ **中位 +3.8%、均值 +4.3%**；块差 +2.6% / +6.2%。块2 的 base 偏低（gate/up 24.6–24.7、slots 3409/3238，块1 为 23.0–23.2/3477–3478），有宿主噪声，但块1 干净对比仍有 +2.6%。所有 8 轮 valid；首轮 base 1 次 arena FAILED 已作废重试成功。
 - **机制对得上**：MTP draft head 从 106,299 tokens / 212.9 MiB → **40,525 tokens / 81.2 MiB**；槽位 3478→3547–3555（约 +75）；MTP drafting 中位 4.21→3.32 ms/轮；接受率 0.801–0.823 vs 0.788–0.815（同档）；tokens/round 3.25–3.31 vs 3.24–3.30（基本同）。
 - **判定：有希望（+3.8%，机制清楚），但只能按工作量选择性用**：上游 `DETAILS.md` 明确 en 子集对 CJK “gets almost no drafts”，中文任务会退化；本测是英文/代码 prompt 的收益。未改默认 profile。下一步需对中文 prompt / 8K 多轮质量做门禁，若只在 code/English 工作负载用，需明确切换政策。
@@ -414,7 +414,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 ## 0.16 全面移植启动：Qwen4 Leap 机制 → FN 专属（2026-12-17 17:00–17:20）
 
-- **分支与参考源**：新建 `exp/fn-iq3s-full`（自 `exp/fn-iq3s-upstream` / `7922d9593` 切出），构建仍用 `build-fn-iq3s`（`flash_next` + `gfx1030`）。源码参考改为 `exp/rdna2-ng-adaptive`（`ecb8ebde2`，只读 worktree `E:\Strata-leap-ng`）：它在 R3 之上含 `36c02ef`（RDNA2 的 `multiProcessorCount` 是 WGP 数，CU 须 `major==10 ? mp*2 : mp`；`h2_scan` 按物理 CU 启动）与 `e5e364c`（`rdna_prog2` 用运行时 `Run::ng` 参数化 40/60/72，RX 6800 XT 自动60；不可硬编码40）。
+- **分支与参考源**：新建 `exp/fn-iq3s-full`（自 `exp/fn-iq3s-upstream` / `7922d9593` 切出），构建仍用 `build-fn-iq3s`（`flash_next` + `gfx1030`）。源码参考改为 `exp/rdna2-ng-adaptive`（`ecb8ebde2`，只读 worktree `E:\Strata\leap-ng`）：它在 R3 之上含 `36c02ef`（RDNA2 的 `multiProcessorCount` 是 WGP 数，CU 须 `major==10 ? mp*2 : mp`；`h2_scan` 按物理 CU 启动）与 `e5e364c`（`rdna_prog2` 用运行时 `Run::ng` 参数化 40/60/72，RX 6800 XT 自动60；不可硬编码40）。
 - **适用性边界（不能照搬）**：日志里的 216 tok/s / DFlash2 / Qwen4 是 40 层、hidden 2048、256 experts top-8、FF512、DFlash2 的 `q4_lite`；本机 FN `flash_next` 是 48 层、hidden 2560、512 experts top-10、FF640、36 GDN + 12 QSA、4×HC，最终草稿器是 MTP（不是 DFlash2）。从 `E:\Strata-data\packs\sc117_iq3_s\native_experts.txt` 核实，逐层混合专家为 gate/up 类型 18(IQ3_XXS)/22(IQ2_S)/21(IQ3_S)/23(IQ4_XS)，down 为 20(IQ4_NL)/42(Q2_0)；当前 Qwen4 专家解码只覆盖 12/13/14/23（与 GDN/RR/RT/DQ/H2/RG 的 2048 常量），所以 R3 的 SIDE 229/RR/RT/DQ/H2/RG15 均不能直接开。
 - **先量清现有通用 GPU-PCIe 路径**（v0.2.33，同一 patched build，`prompt_long_code` 384）：base 63.53；`--pcie-frac 1`（auto 模式=2，搬入 staging 再算）CPU experts 0.88 个/层、pool 4.21 ms/轮，但 wait-for-rings **47.93 ms**、decode **51.57 tok/s**。追加 `--pcie-mode direct`（mode=1，GPU 直接读 mapped pinned arena）：pcie experts 9.49 个/层、wait **67.94 ms**、decode **37.50 tok/s**（base 64.05）。**开关不能完成 CPU-free**：通用 `native_expert_grouped` 直读或 staging 都受 PCIe/访存模式拖累；需要 R3 那类按 RDNA2 重写的直读/侧向内核与缓存/整层融合，而不是 `ADAPT_FETCH` 微调。
 - **第一块已落地代码（opt-in 基础设施，无性能声明）**：新增 [rdna_side_q8.cuh](../engine/src/kernels/cuda/rdna_side_q8.cuh)，把 Qwen4 的 Sideways Q8_0 思路改成 FN 通用列宽：每 wave 处理 256 列×最多32个 block 的 slab，`S=ceil(n_in/1024)` 支持 n_in=640/2560/6144（不硬编码 2048/40）；lane 持有一个 Q8_0 block 的两个16字节权重与激活寄存器，按 slab 汇总；大矩阵用 R=16、小矩阵 R=4。在 [rdna_mmvq.cu](../engine/src/kernels/cuda/rdna_mmvq.cu) 与 [native_mmvq.cu](../engine/src/kernels/cuda/native_mmvq.cu) 接线 `STRATA_SIDE` bit1（仅 gfx103x，opt-in；启用时禁用 Q8 pair 融合以回落到两次 Sideways）。首次编译因 `ld16` 指针类型失败，改为 `const void*` 后编译通过。
@@ -488,11 +488,11 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 | 项 | 现状（查过的证据） | 未做部分 / 是否值得 |
 |---|---|---|
-| **Knapsack 目标专属 expert profile** | **未做**。现用 `E:\Strata-0225\data\expert-profile.bin` 是 STRP v1、48×512、24576 ranked 的 FN 形状表（`want=n_ranked=24576`，2026-11-05），但它只是 shipped/频率排名；本分支 `terminal/tools/make_profile.py` 还是 v0.2.33 版（6.7 KB，无 knapsack）。Qwen4 的 `E:\Strata-0225\terminal\tools\make_profile.py` 是 #8213 版（15.2 KB：按 `hits / layer_bytes` 密度排序，`STRATA_PROFILE_KNAPSACK`、`--model`/`--layer-bytes`），`expert_cache.cpp rank_learned_profile(..., layer_bytes)` 也多了 knapsack 分支（`STRATA_PROFILE_KNAPSACK=0` 可关）。路由 trace 用本分支已有的 `--dump-routing FILE`。 | FN 的 per-layer blob_bytes 有 **7 档 1,510,400–2,662,400 B（1.76×，Qwen4 只有 1.25×）**：1510400×5、1715200×3、1868800×1、1971200×15、2176000×14、2329600×9、2662400×1（`native_experts.txt`）。**值得做，最高优先**：移植 knapsack 排序（或先 bench-fn 小脚本），用目标 prompt 的 trace 出新 profile；它同时改 base 与 resident 臂的初始 fill，用同配置 ABBA 比较。 |
+| **Knapsack 目标专属 expert profile** | **未做**。现用 `E:\Strata\0225\data\expert-profile.bin` 是 STRP v1、48×512、24576 ranked 的 FN 形状表（`want=n_ranked=24576`，2026-11-05），但它只是 shipped/频率排名；本分支 `terminal/tools/make_profile.py` 还是 v0.2.33 版（6.7 KB，无 knapsack）。Qwen4 的 `E:\Strata\0225\terminal\tools\make_profile.py` 是 #8213 版（15.2 KB：按 `hits / layer_bytes` 密度排序，`STRATA_PROFILE_KNAPSACK`、`--model`/`--layer-bytes`），`expert_cache.cpp rank_learned_profile(..., layer_bytes)` 也多了 knapsack 分支（`STRATA_PROFILE_KNAPSACK=0` 可关）。路由 trace 用本分支已有的 `--dump-routing FILE`。 | FN 的 per-layer blob_bytes 有 **7 档 1,510,400–2,662,400 B（1.76×，Qwen4 只有 1.25×）**：1510400×5、1715200×3、1868800×1、1971200×15、2176000×14、2329600×9、2662400×1（`native_experts.txt`）。**值得做，最高优先**：移植 knapsack 排序（或先 bench-fn 小脚本），用目标 prompt 的 trace 出新 profile；它同时改 base 与 resident 臂的初始 fill，用同配置 ABBA 比较。 |
 | **槽位/预算** | 部分已做（§0.21）：`--vram-reserve-mib` 1600→400 给 2918→3487 槽；reserve400 同配置 384 ABBA base 65.78 / claim 53.10（−19.3%），未写进 canonical profile。当前初始 fill 的**每层槽数 29–78 不均**。 | 未测：`--expert-cache-per-layer`（单 flag，每层自己的槽）**便宜值得试**；`--kv-resident` 32768→20480 只腾约 (32768−20480)×1056 B×12 QSA≈155 MB→约 75 槽，低预期；`--kv k8v4` 旧测持平不重做；`--adapt-swaps` 在 fn resident 路径 adaptive tier 本就关掉（无关）。 |
 | **adaptive overlap** | **未做，且不该做**：`adapt_overlap()`（generate.cpp:2603）在 `_WIN32 && STRATA_USE_HIP` 被 `win_hip_risky_decide` 拒绝，除非 `STRATA_WIN_HIP_RISKY=1`（当年 gfx1030 有 GPU fault+display timeout 记录）。更关键：`STRATA_FN_RESIDENT` 的 fn_ok 路径把 adaptive tier 关掉（usage 空、fetch_admit 不跑、无 host loop）→ 它对 resident 臂**不适用**，只可能让 base 臂更快（相对目标更差）。 | 跳过。FN 自己的 overlap 已在 §0.20 做（claim/mix）。 |
 | **micro-PR 3 项** | **未做**。Qwen4 的三项（#7796 GDN n=2048 展开 / #7841 αβ tiling / #7834 Q8 HC stage-once）是为 q4_lite 2048 写的；本分支没有对 2560 的对应实现（`q4lite/q4_gdn.cu`、`q4_hc.cu` 是 Qwen4 q4_lite 专用，FN 走 native GDN/HC）。 | 需按上游 diff 把 2048 常量/展开改到 FN 2560；先估上限：T4 账本 GDN 段 qkv gemv 2.59 + z 1.56 + rec 0.60 + out-proj 1.50 + ab 0.27 ≈ 6.5 ms/窗（hc up/down 另 ~2.5 ms）。**有上限但中等成本**：先挑 1 个收益可测的做（先 #7841 αβ tiling / #7796 2560 展开）。 |
-| **DENSE_I8 移植** | **未做**。本分支只有 CUDA `dense_i8_tc.cu`；参考 `E:\Strata-leap-ng\engine\src\prefill\dense_i8.cu` 是完整 RDNA2 W8A8 dense prompt GEMM（`STRATA_DENSE_I8=1` + ROT/QV2/UPMIX 等，文件注释说在 Flash-Next dense 形状实测 63–80 TOPS，1.79× tuned FP16 rocBLAS），**只改 prefill**。 | 移植 `prefill/dense_i8.cu` + prefill gemm 接线；不影响 decode tok/s：384-token 测只有 75 prompt token（prefill ≈1.4 s/请求），只有长 prompt 场景才有值 → **低优先**。 |
+| **DENSE_I8 移植** | **未做**。本分支只有 CUDA `dense_i8_tc.cu`；参考 `E:\Strata\leap-ng\engine\src\prefill\dense_i8.cu` 是完整 RDNA2 W8A8 dense prompt GEMM（`STRATA_DENSE_I8=1` + ROT/QV2/UPMIX 等，文件注释说在 Flash-Next dense 形状实测 63–80 TOPS，1.79× tuned FP16 rocBLAS），**只改 prefill**。 | 移植 `prefill/dense_i8.cu` + prefill gemm 接线；不影响 decode tok/s：384-token 测只有 75 prompt token（prefill ≈1.4 s/请求），只有长 prompt 场景才有值 → **低优先**。 |
 
 **整层常驻 / 融合之前的计划（按性价比序）**
 
@@ -537,7 +537,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 ## 0.26 DENSE_I8 移植（opt-in）：prefill 4.1× 但输出全 0——正确性 bug 未解，未启用
 
-- **移植内容**：从 `E:\Strata-leap-ng\engine\src\prefill\dense_i8.cu/.h`（0.1.73/Qwen4 的 RDNA2 W8A8 dense prompt GEMM）原样拷入 `engine/src/prefill/`；CMake HIP 段加源；`gemm.hpp` 加 `void* i8_buf_`、`bool w_scratch_once_`；`gemm.cu` 加 include、析构 free、`f16_inplace` 的 dense_i8 hook（`w_scratch && STRATA_DENSE_I8=1` → `strata_dense_i8_f16o`，含 `STRATA_DENSE_I8_CHECK` 参考）。
+- **移植内容**：从 `E:\Strata\leap-ng\engine\src\prefill\dense_i8.cu/.h`（0.1.73/Qwen4 的 RDNA2 W8A8 dense prompt GEMM）原样拷入 `engine/src/prefill/`；CMake HIP 段加源；`gemm.hpp` 加 `void* i8_buf_`、`bool w_scratch_once_`；`gemm.cu` 加 include、析构 free、`f16_inplace` 的 dense_i8 hook（`w_scratch && STRATA_DENSE_I8=1` → `strata_dense_i8_f16o`，含 `STRATA_DENSE_I8_CHECK` 参考）。
 - **踩的坑（都修）**：最初用 `W == scratch_` 判定（scratch_ 指针恒定 → 每次 f16_inplace 都触发）→ 移植参考的 `w_scratch_once_`（dequant 进 scratch 后置 true、f16 调用消费；bf16 路径 true）；声明同步。
 - **测试**（`F:\本地大模型优化\bench\prompt_agent_multi.txt`，311 prompt tokens，max-new 16，profile 默认 + DENSE_I8=1）：`prefill 311 tokens 2692 ms → 651 ms（4.13×）`，日志 `the dense projections run as W8A8 int8`。**但 `output :` 全 0（16 个 0）**，base 正常 85 字符；不可用。
 - **诊断**：`STRATA_DENSE_I8_CHECK` 对比（前 128 行 FP16 参考）：#0 T=311 N=320 K=10240 rel_l2 4.4e-3 正常，之后多数 shape nonfinite（如 N=10240 K=2560、N=6144 K=2560、N=320 K=10240 …）。SKIP_K 实验：skip 10240,320 时前两个（N=10240 K=2560 / N=6144 K=2560）通过（rel 7.8e-3 / 6.9e-3），但 output 仍全 0；只让 K=2560 走 dense 也是全 0；`STRATA_TSUM=0` 无变化。check 的 cublas 参考可能受 HIP `set_stream` 不更新 cublas handle 的竞态影响（分支里 cublasSetStream 只在 init；set_stream 的 #if 排除了 HIP），故 rel 结果只作线索。

@@ -3,10 +3,10 @@
 ## 0. 先读哪些
 
 - 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.17（最新：§0.16 全面移植启动、`exp/fn-iq3s-full`、参考 `exp/rdna2-ng-adaptive`；§0.17 FN 六格式多列专家内核 opt-in、EXPDEC/R2 排除与 CPU-free 下一步）**；§0.3–0.5 是旧 fork 的历史实验。
-- 当前工作树：`E:\Strata-leap-upstream`，分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` / `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`。
-- 旧分支档案：`E:\Strata-leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
+- 当前工作树：`E:\Strata\leap-upstream`，分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` / `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`。
+- 旧分支档案：`E:\Strata\leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
 - 原始日志在各工作树的忽略目录 `bench-fn/`（未入库）。早期评估文档：`C:\Users\weile\Documents\deepseek-harness\default-workspace\Strata-RDNA2-Leap_迁移评估_Qwen3.8-Flash-Next-IQ3_S.md`（结论已被 §0.3–0.5 更新）。
-- 上游只读探针/隔离件：`E:\Strata-upstream-probe\artifacts\engine0183\strata.exe`（官方 0.1.83，未安装、未替换 0.1.58）。
+- 上游只读探针/隔离件：`E:\Strata\upstream-probe\artifacts\engine0183\strata.exe`（官方 0.1.83，未安装、未替换 0.1.58）。
 - MTP 核验（§0.10）：本地 `mtp/rt` 31 张量 31/31 匹配 v0.2.33 `mtp_fetch.py` pinned `de4b8e4…` 的 SHA256；HF 最新 `812d96e1…` 仅改 README/模板/tokenizer_config，权重未变；没有更新 MTP 可换。
 
 ## 1. 当前状态（exp/fn-iq3s-upstream）
@@ -34,7 +34,7 @@
 
 ## 2. 不要做 / 约束
 
-- 不改 `E:\Strata-0225`、官方 0.1.58 二进制/profile、`E:\Strata-data`、Qwen4 q4_lite；官方 0.1.83 仅在隔离目录。
+- 不改 `E:\Strata\0225`、官方 0.1.58 二进制/profile、`E:\Strata-data`、Qwen4 q4_lite；官方 0.1.83 仅在隔离目录。
 - 不默认移植旧 fork 的 RG/租约/常驻代码（未逐项验证）。
 - 锁页 QC：有效轮必须有 `cudaHostRegister PORTABLE ok` 与 `large pages (2097152 B)`；出现 `cudaHostRegister of the whole arena FAILED` 的轮次作废，用新进程重试。
 - 后台基准结束确认 `Get-Process strata` 无残留；`bench_readthrough.py` 每轮记录 `leftover_strata`。
@@ -63,7 +63,7 @@
 4. `STRATA_IQ_PREFETCH=4096` 无益；`--pool-tasks 36`、`--host-core sibling` 无稳定收益（§0.15）；`--draft-vocab en` 只对英文/code +3.8%、中文 −22.1%，仅条件候选，不可全局默认。
 5. `--spec 6/8` 均已测负（§0.15）。**下一步：Knapsack 目标专属 expert profile → 槽位/预算 → adaptive overlap → micro-PR / DENSE_I8 移植 → FN 整层常驻 / H2。**
 6. §0.16–0.19 已做：FN Q8 sideways（opt-in 无益）、FN 六格式多列内核（opt-in −2%）、FN all-experts pinned-RAM resident plan + 设备侧 RT LRU（`STRATA_FN_RESIDENT=1`，384 ABBA −32%）；**§0.19 修好 plan kernel（12.7→1.14 ms，−22.6% 仍负）、两流 overlap 失败（hit grouped 被 copy kernel 拖慢 9×）**。下一步：同 kernel copy-block overlap 或整层 work-claiming 常驻程序（非专家 18.1 ms 的 launch 开销）或更大 slot 预算；命中率 58.9%，纯策略上限 Belady 73.2%。
-7. **§0.22 核查（整层常驻/融合之前）**：仍未做、按性价比：① **Knapsack 目标专属 expert profile**（现 `E:\Strata-0225\data\expert-profile.bin` 只是 48×512 频率排名表；Qwen4 #8213 的 hits/MiB knapsack 在 `E:\Strata-0225\terminal\tools\make_profile.py`，本分支 make_profile.py 没有；FN 层 blob 7 档 1.51–2.66 MB（1.76×）更异构；用 `--dump-routing` trace）② `--expert-cache-per-layer` 单 flag 便宜试 ③ micro-PR 挑 1 项做 FN 2560 重做（GDN 段 ~6.5 ms/窗）④ DENSE_I8（RDNA2 `E:\Strata-leap-ng\engine\src\prefill\dense_i8.cu`）只对长 prefill，低优先 ⑤ **跳过 adaptive overlap**（Windows HIP refuse；fn_ok 路径 adaptive tier 已关，只涨 base）。之后才是整层常驻/融合；静态热集 pin/LFU 仍未实现。
+7. **§0.22 核查（整层常驻/融合之前）**：仍未做、按性价比：① **Knapsack 目标专属 expert profile**（现 `E:\Strata\0225\data\expert-profile.bin` 只是 48×512 频率排名表；Qwen4 #8213 的 hits/MiB knapsack 在 `E:\Strata\0225\terminal\tools\make_profile.py`，本分支 make_profile.py 没有；FN 层 blob 7 档 1.51–2.66 MB（1.76×）更异构；用 `--dump-routing` trace）② `--expert-cache-per-layer` 单 flag 便宜试 ③ micro-PR 挑 1 项做 FN 2560 重做（GDN 段 ~6.5 ms/窗）④ DENSE_I8（RDNA2 `E:\Strata\leap-ng\engine\src\prefill\dense_i8.cu`）只对长 prefill，低优先 ⑤ **跳过 adaptive overlap**（Windows HIP refuse；fn_ok 路径 adaptive tier 已关，只涨 base）。之后才是整层常驻/融合；静态热集 pin/LFU 仍未实现。
 
 
 **已重测后不优先**：DFlash2 及其 draft-conf/spec6/selq4/block-input/fallback-none 组合（§0.9，0.1.83 同 build −8.2%）。**不适用 Qwen4 项**：k8v4（IQ3_S 持平）、DQ（未移植）、`STRATA_SIDE`、`STRATA_PF_DF`。auto 策略小样本噪声大、4 个正向开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不启用、扩大质量评测集与安静环境复测仍待做；若继续做上游升级保持 `exp/fn-iq3s-upstream` 小增量。
