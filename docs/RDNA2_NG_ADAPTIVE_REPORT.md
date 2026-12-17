@@ -3,8 +3,8 @@
 - **时间**：2026-12-15
 - **分支**：`exp/rdna2-ng-adaptive`（基于 `3f2929b` / `rx6800xt-leap-r3-final`）
 - **测试平台**：单卡 AMD Radeon RX 6800 XT 16 GB（`gfx1030`，36 WGP / 72 CU，128 MB Infinity Cache，512 GB/s GDDR6，Windows HIP）
-- **独立产物**：`E:\Strata-leap-round3\dist-r3-leap\strata-windows-x64-hip\strata.exe`
-- **红线遵守**：未改动 `E:\Strata-0225\qwen4-abl*.json`、`E:\Strata-data`、`E:\Strata-0225\dist`、`dist`、`dist-r3`；保留 1.3s WDDM Watchdog，未改 TDR。
+- **独立产物**：`E:\Strata\leap-round3\dist-r3-leap\strata-windows-x64-hip\strata.exe`
+- **红线遵守**：未改动 `E:\Strata\0225\qwen4-abl*.json`、`E:\Strata-data`、`E:\Strata\0225\dist`、`dist`、`dist-r3`；保留 1.3s WDDM Watchdog，未改 TDR。
 
 ---
 

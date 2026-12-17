@@ -1,9 +1,9 @@
 # 第三轮 RDNA2 Leap 主干移植与验收报告（单卡 RX 6800 XT / gfx1030）
 
 - **时间**：2026-12-15
-- **仓库**：`E:\Strata-leap-round3`（基线 `ffc233f` → 最新提交 `31a3b96`）
-- **独立产物**：`E:\Strata-leap-round3\dist-r3-leap\strata-windows-x64-hip\strata.exe`
-- **红线遵守情况**：未改动 `E:\Strata-0225\qwen4-abl.json`、`run-qwen4*.bat`、`E:\Strata-data`、`E:\Strata-0225\dist`、`dist`、`dist-r3`；生产 Q8_0 pack 与候选 Q4_0 pack 严格隔离；保留 1.3s Watchdog、未改 TDR。
+- **仓库**：`E:\Strata\leap-round3`（基线 `ffc233f` → 最新提交 `31a3b96`）
+- **独立产物**：`E:\Strata\leap-round3\dist-r3-leap\strata-windows-x64-hip\strata.exe`
+- **红线遵守情况**：未改动 `E:\Strata\0225\qwen4-abl.json`、`run-qwen4*.bat`、`E:\Strata-data`、`E:\Strata\0225\dist`、`dist`、`dist-r3`；生产 Q8_0 pack 与候选 Q4_0 pack 严格隔离；保留 1.3s Watchdog、未改 TDR。
 
 ---
 
