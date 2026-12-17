@@ -644,6 +644,14 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **结论**：档位调节**有效但只是提示词级**：`off/none` 可靠地关掉 thinking；`low`/`high(xhigh)` 只差一句 system 指令；**`medium` 不特殊（反而没有默认的 xhigh 指令）**；档位**不改** thinking 上限——上限固定来自 profile 的 `reasoning_budget_tokens: 2048`（可按请求传 `reasoning_budget_tokens` 硬控）。要真正控思考长度，用 off 或 budget。
 
 
+## 0.38 思考预算：canonical 2048→4096 + DSH 按档位给预算（2026-12-18）
+
+- **canonical profile**：`upstream0183-auto.json` 的 `reasoning_budget_tokens` 2048 → **4096**（nothink 变体仍是 0）。
+- **DSH 侧按档位**（`cordis.patch.yml`，备份 `.bak-20261218-iq3s-canonical`）：provider `self` 加 `thinkingBudgets: {minimal:1024, low:2048, medium:4096, high:8192}`；模型 `strata-local` 加 model-level `compat: {thinkingFormat: openai, supportsReasoningEffort: true, thinkingTokenBudgetField: thinking_budget_tokens}`。pi-ai 只在 compat 里配了 `thinkingTokenBudgetField` 时才会发这个字段，所以同 provider 的 qwen4 模型不受影响。档位效果：off→不发预算+`enable_thinking:false`；low→2048；medium→4096；high→8192（Terminal 读 `thinking_budget_tokens` 别名——server.py 的 thinking_token_budget/thinking_budget/thinking_budget_tokens 三种都收）。**DSH 需重启生效**。
+- **实测**（canonical，port 8095）：knight 题（8×8 马）设 4096 后 reasoning 3089 tokens / 总 4077 / 66.7 s，log `thinking budget reached (3072 tokens): wrapping up the thinking`（4096 被答案余量削到 3072，因为这次 max_tokens=4096）；`thinking_budget_tokens: 32` 别名生效 → log `thinking budget reached (32 tokens)`。no leftover。
+- 依据：2048 在 knight 题上就会撞顶；现在 low/medium/high 有预算梯度，high 不再名不副实。
+
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。

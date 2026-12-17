@@ -50,6 +50,6 @@
     "STRATA_FN_IQ3S_AUTO": "1",
     "STRATA_FUSE_CONVAB": "1"
   },
-  "reasoning_budget_tokens": 2048,
+  "reasoning_budget_tokens": 4096,
   "reasoning_loop_recovery": "stop"
 }
