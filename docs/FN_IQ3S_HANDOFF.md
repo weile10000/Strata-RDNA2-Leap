@@ -2,7 +2,7 @@
 
 ## 0. 先读哪些
 
-- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.11（最新：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略、§0.8 Qwen4 早期台阶复盘、§0.9 DFlash2 0.1.83 复测、§0.10 MTP 核验、§0.11 原排序前三项实测）**；§0.3–0.5 是旧 fork 的历史实验。
+- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.12（最新：上游锚定分支、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略、§0.8 Qwen4 早期台阶复盘、§0.9 DFlash2 0.1.83 复测、§0.10 MTP 核验、§0.11 原排序前三项实测、§0.12 重启后干净态复测）**；§0.3–0.5 是旧 fork 的历史实验。
 - 当前工作树：`E:\Strata-leap-upstream`，分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` / `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`。
 - 旧分支档案：`E:\Strata-leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
 - 原始日志在各工作树的忽略目录 `bench-fn/`（未入库）。早期评估文档：`C:\Users\weile\Documents\deepseek-harness\default-workspace\Strata-RDNA2-Leap_迁移评估_Qwen3.8-Flash-Next-IQ3_S.md`（结论已被 §0.3–0.5 更新）。
@@ -19,6 +19,7 @@
 - 旧 0.1.58 强配置历史结果：FETCH1 + adapt-every 1 + pcie-frac 0.40 约 62–65 tok/s（相对默认 50 左右提升）；非 bit-exact；审计 0 差异。见 §0.3–0.4。
 - §0.7 新结果：4 个正向开关 ABBA 均不显著（B6 +0.7% 均值、Q80 -2.0%、FUSE_WAIT -2.4%；FUSE_HITS 合并 8+8 +1.4%，p=0.335），**都不启用**。8K 四轮质量：新旧 × FETCH 开/关 4 配置全 4/4、答复逐字一致。auto 策略：`STRATA_FN_IQ3S_AUTO=1` 时自动关 preset 并默认 pcie-frac 0.40（显式仍优先），Terminal serve 冒烟通过。大页碎片 1450 用 pinned.cu 512MiB 分块提交补丁恢复（94 pieces）；同一 patched build 的 explicit vs auto 2×4 轮 ABBA：explicit 中位 61.72，auto 59.79（2 个 auto 慢轮 gate/up 28.3–28.6；正常 gate/up 两轮 61.62/61.28）→ 噪声范围内无惩罚证据；share 均 102/256。主 profile 仍用官方 0.1.83 + 显式设置，auto 保持 opt-in。
 - §0.9 DFlash2 0.1.83 复测：旧 11-08 的「DFlash2 慢于 MTP」是 0.1.58 环境；已下载 tuned selq4 pack（339,694,592 B, SHA 4df2e5ab…）、用 patched build 同 build 对比。conf 扫描 0.8→42.56、0.7→41.59、0.5→36.25、0.35→39.31（slots 2730–3084，cross 3000 档）；同 build 2×4 ABBA：MTP 中位 48.28 vs DFlash2(conf0.8) 44.32（**-8.2%**）。DFlash2 每轮更快（draft 5.0 vs 7.7ms、gate/up 19–20 vs 26–33ms）但 161 轮 vs 120 轮（2.39 vs 3.21 tok/轮）。结论：仍不切默认；DFlash2 相关 flags 已测（spec6/conf/selq4/block-input/fallback-none）。
+- §0.12 重启后干净态：健康 base **66.17 tok/s**（wait 15.3、draft 4.23、gate/up 22.6、slots 3483）；14:45–15:10 的 48–50 是 GPU 侧降速（wait→23.3、draft→7.6、CPU pool 不变）。重启后 `--mtp-q4 all` 中位 +0.2%/均值 −1.0%（tokens/round 3.25→3.16）→ 之前 +1.9% 收益作废；`STRATA_HC_REQ8=1` −8.2% 确认负。基线用 66.17，不要用 49。
 - §0.11 原排序实测（一）：`STRATA_IQ3S_MT1=1` 在本机 AMD 是 no-op（`cpu_gather_fast` 要求 GenuineIntel）；`--mtp-q4 all` 2×4 ABBA base 中位 48.23 对 flag 49.14（+1.9%，两块同向），draft 7.64→6.18 ms/轮、接受率 0.793→0.804、槽位约同；`STRATA_HC_REQ8=1` 首块 −2.2%（槽位 +180，但接受率略降）。详细 §0.11。
 
 ## 2. 不要做 / 约束
