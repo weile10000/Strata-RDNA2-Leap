@@ -69,3 +69,5 @@
 **已重测后不优先**：DFlash2 及其 draft-conf/spec6/selq4/block-input/fallback-none 组合（§0.9，0.1.83 同 build −8.2%）。**不适用 Qwen4 项**：k8v4（IQ3_S 持平）、DQ（未移植）、`STRATA_SIDE`、`STRATA_PF_DF`。auto 策略小样本噪声大、4 个正向开关（B6/Q80/FUSE_WAIT/FUSE_HITS）不启用、扩大质量评测集与安静环境复测仍待做；若继续做上游升级保持 `exp/fn-iq3s-upstream` 小增量。
 
 **大页注意：** 13:32 起出现 `large pages refused ... VirtualAlloc error 1450`；已加 `pinned.cu` 512MiB 分块提交补丁恢复大页（`strata: large-page arena: committed 50295996416 B in 94 x 512 MiB pieces` + `large pages (2097152 B)`）。后续有效轮仍必须检查 `large pages (2097152 B)`；chunk 补丁是本地小补丁，未上游化。
+- §0.35–0.36：E:\\Strata 收纳（E:\\Strata\\leap-upstream 等 7 目录；绝对路径全改 + worktree gitdir 修 + 重建）；IQ3_S 启动项换 0.1.83 canonical（vision 留旧 0.1.58；旧备份在 E:\\Strata\\0225\\launch-backup-iq3s-0158）；DSH strata-local 改名 canonical（id 不变）；quality_multiturn 扩到 13 项，canonical 13/13。
+

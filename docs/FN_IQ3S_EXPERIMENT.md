@@ -631,6 +631,12 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **冒烟**：搬家后 canonical 的 smoke_serve 全 checks true（引擎 exe 在 E:\Strata\leap-upstream\build-fn-iq3s\strata.exe，argv 含 r400/knapsack/adapt-every 1）；nothink 变体 smoke_serve ok=true、engine_0183/http_200、无残留。
 
 
+## 0.36 接入 DSH + 扩大评测集（2026-12-18 凌晨）
+
+- **DSH**：`C:\Users\weile\.dsh\profiles\desktop\cordis.patch.yml`（已备份 `cordis.patch.yml.bak-20261218-iq3s-canonical`）：`strata-local` 的显示名由 "Strata · IQ3_S 旧装" → **"Strata · IQ3_S 0.1.83 canonical"**（注释更新）；**id 不变**（旧会话仍映射），端点仍 `http://127.0.0.1:8080/v1`（新启动项仍 8080），`preset-iq3s` 未改。DSH 需重启后才读新显示名。
+- **评测**：`quality_multiturn.py` 扩为 **13 项**：原 4 轮 8K（needle / memory / arithmetic / code）+ 9 个新规则打分题：`en_train_minutes`、`zh_json_city`、`py_is_even`、`needle_4k_early`（4K 上下文、needle 在 10% 位置）、`zh_add_memory`（两轮）、`primes_1_20`、`json_extract_order`、`math_17x23`、`reverse_abcdef`。结果在 `evidence["extra_tasks"]`，并入 `score.checks` / `score.passed`。canonical 实跑：**13/13 passed**（`bench-fn/quality-multiturn-upstream0183-auto.json`）。
+
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。

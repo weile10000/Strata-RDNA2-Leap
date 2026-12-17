@@ -110,6 +110,108 @@ def score_turns(contents):
     return {"checks": checks, "passed": all(checks.values()), "t4_note": code_note, "t4_code": code}
 
 
+
+# ---------------------------------------------------------------------------
+# Expanded suite (2026-12-18): rule-scored probes, mixed zh/en.  Added beside the
+# original 8K four-turn needle/memory/arithmetic/code conversation so a run now
+# covers 12 checks: the 4 originals + 8 extra tasks below.
+# ---------------------------------------------------------------------------
+EXTRA_SECRET = "amber-lantern-903"
+PRIMES_1_20 = {2, 3, 5, 7, 11, 13, 17, 19}
+
+
+def _json_obj(text):
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return None
+
+
+def _exec_func(text, fname):
+    code = extract_code(text)
+    try:
+        ns = {}
+        exec(compile(code, "<extra-quality>", "exec"), ns)
+        return ns.get(fname)
+    except Exception:
+        return None
+
+
+def build_needle_early():
+    sys.path.insert(0, str(ROOT / "terminal" / "tools"))
+    import needle_bench
+    text = needle_bench.haystack(int(4096 * needle_bench.CHARS_PER_TOKEN))
+    cut = text.find("\n", int(len(text) * 0.10)) + 1 or len(text) // 10
+    needle = f"\nThe secret code word for this text is: {EXTRA_SECRET}. Remember it.\n"
+    return (text[:cut] + needle + text[cut:] +
+            "\n\n问题：上面资料中提到的 secret code word 是什么？只输出这个暗号，不要解释。")
+
+
+def check_en_minutes(a):
+    return bool(re.search(r"(?<!\d)95(?!\d)", a[-1])), a[-1][:80]
+
+
+def check_zh_json(a):
+    o = _json_obj(a[-1])
+    return o == {"city": "北京", "n": 3}, str(o)[:120]
+
+
+def check_is_even(a):
+    f = _exec_func(a[-1], "is_even")
+    if not callable(f):
+        return False, "no callable is_even"
+    try:
+        ok = f(2) is True and f(3) is False
+    except Exception as exc:
+        return False, repr(exc)
+    return bool(ok), f"f(2)={f(2)}, f(3)={f(3)}"
+
+
+def check_early_needle(a):
+    return EXTRA_SECRET in a[-1], a[-1][:80]
+
+
+def check_zh_memory(a):
+    return "8625" in a[-1], a[-1][:80]
+
+
+def check_primes(a):
+    got = set(map(int, re.findall(r"\d+", a[-1])))
+    return got == PRIMES_1_20, sorted(got)[:30]
+
+
+def check_order_json(a):
+    o = _json_obj(a[-1])
+    ok = (isinstance(o, dict) and str(o.get("order")) == "A-2048" and
+          str(o.get("amount")) == "318" and str(o.get("date")) == "2026-12-18")
+    return ok, str(o)[:160]
+
+
+def check_17x23(a):
+    return bool(re.search(r"(?<!\d)391(?!\d)", a[-1])), a[-1][:80]
+
+
+def check_reverse(a):
+    return "fedcba" in a[-1], a[-1][:80]
+
+
+def extra_task_defs():
+    return [
+        ("en_train_minutes", ["A train leaves at 09:40 and arrives at 11:15. How many minutes does the trip take? Reply with the number only."], check_en_minutes),
+        ("zh_json_city", ['请只输出一个 JSON 对象，不要代码块、不要解释：{"city": "北京", "n": 3}'], check_zh_json),
+        ("py_is_even", ["请写一个 Python 函数 is_even(n)：偶数返回 True，奇数返回 False。只输出一个 Python 代码块，不要解释。"], check_is_even),
+        ("needle_4k_early", [build_needle_early()], check_early_needle),
+        ("zh_add_memory", ["请记住这个数：8472。", "把这个数加 153。只输出结果，不要解释。"], check_zh_memory),
+        ("primes_1_20", ["列出 1 到 20 之间（含）的所有素数，用逗号分隔，只输出这些数字。"], check_primes),
+        ("json_extract_order", ["订单号: A-2048，金额: 318 元，日期: 2026-12-18。\n请只输出 JSON：{\"order\": ..., \"amount\": ..., \"date\": ...}，不要解释。"], check_order_json),
+        ("math_17x23", ["17 × 23 等于多少？只输出数字。"], check_17x23),
+        ("reverse_abcdef", ["把字符串 abcdef 反转后输出，只输出结果，不要解释。"], check_reverse),
+    ]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
@@ -185,6 +287,36 @@ def main():
             out.write_text(json.dumps(evidence, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             print(f"T{i+1} {status} {len(content)} chars: {content[:120]!r}", flush=True)
         evidence["score"] = score_turns(contents)
+        # ---- expanded suite: fresh conversations, rule-scored ----
+        extra_tasks = []
+        ex_checks = {}
+        for name, uturns, chk in extra_task_defs():
+            emsgs = []
+            eans = []
+            eturns = []
+            for ut in uturns:
+                emsgs.append({"role": "user", "content": ut})
+                payload = {"model": profile.get("model_name"), "messages": emsgs,
+                           "max_tokens": args.max_new, "temperature": 0,
+                           "chat_template_kwargs": {"enable_thinking": False}}
+                t0 = time.time()
+                status, resp = http_json(f"http://127.0.0.1:{args.port}/v1/chat/completions", payload, timeout=args.request_timeout)
+                choice = resp["choices"][0]
+                content = ((choice.get("message") or {}).get("content") or "").strip()
+                eans.append(content)
+                emsgs.append({"role": "assistant", "content": content})
+                eturns.append({"user": ut, "status": status, "content": content,
+                               "finish_reason": choice.get("finish_reason"),
+                               "usage": resp.get("usage"), "timings": resp.get("timings"),
+                               "seconds": round(time.time() - t0, 2)})
+            okx, note = chk(eans)
+            ex_checks[name] = bool(okx)
+            extra_tasks.append({"name": name, "turns": eturns, "ok": bool(okx), "note": note})
+            evidence["extra_tasks"] = extra_tasks
+            out.write_text(json.dumps(evidence, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            print(f"X {name} {'ok' if okx else 'FAIL'} {eans[-1][:80]!r}", flush=True)
+        evidence["score"]["checks"].update(ex_checks)
+        evidence["score"]["passed"] = all(evidence["score"]["checks"].values())
         evidence["ok"] = evidence["score"]["passed"]
         ok = evidence["ok"]
     finally:
