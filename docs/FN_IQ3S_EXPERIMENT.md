@@ -50,6 +50,10 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 结论：不是只有自编版有效——**官方生产二进制 0.1.58 已支持并受益**。默认间隔 4 下中位从 48.24 到 59.50（+23.3%）；把 `adapt-every` 设 1 后约 56→60。相对默认基线，组合设置约 +23–26%。自编 0.1.73 在同一 `adapt-every 1` 条件下又高约 3–4%，但本轮不把升级引擎作为必要条件。
 
+**512-token 长输出复核（官方 0.1.58，默认 `adapt-every 4`，交替控制组）：** control 53.66 / 54.00（中位 **53.83**），`ADAPT_FETCH=1` 61.88 / 59.53（中位 **60.71，+12.8%**）。输出质量抽查：解码官方 tokenizer 后，首对 control/fetch 两次生成的前 **1,810 个字符完全相同**（都给出线程安全 TTL LRU 缓存的 Python 实现），之后只在 `put()` 的 docstring 出现同义措辞差异；未见乱码、拒答或退化。仍有动态缓存带来的非 bit-exact 差异，不能替代正式质量评测。
+
+**阈值探索性扫描（官方 0.1.58，默认 `adapt-every 4`，`FETCH=1`，每个配置仅一次 256-token）：** 默认 MIN=1.0/MARGIN=0.5 本次 52.45；MIN=0.5/MARGIN=0.25 为 47.29（且自适应 tier 换入急增）；MIN=0.25/MARGIN=0.1 为 59.62；MIN=2.0/MARGIN=0.5 为 60.98；MIN=1.0/MARGIN=0.0 为 59.44。单次方差明显（默认配置其它轮为 59–60，亦出现过 51–52），且准入数/交换量并不单调，**没有足够证据改动默认阈值，继续使用 MIN=1.0/MARGIN=0.5**。
+
 ### 正确性 / 稳定性
 
 - 官方 0.1.58 + `FETCH=1` + `--adapt-every 1`，再加 `STRATA_ADAPT_FETCH_VERIFY=1` 与 `STRATA_ADAPT_CHECKRES=1` 的 64-token 审计：`fetch verify` 合计 **4,149 个准入槽读回，0 differ**；`residency check` **22 窗口、0 mismatch / 0 entries**；exit 0。审计读回开销大，14.28 tok/s 不用于性能比较。
