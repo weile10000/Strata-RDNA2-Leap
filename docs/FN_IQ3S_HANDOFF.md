@@ -42,6 +42,9 @@
 
 ## 3. 下一步
 
+**§0.24 之后**：Knapsack 目标 profile（目标 prompt 的 hits/bytes 密度）在 claim 臂 384 ABBA +1.49%（base 也 +2.4%，相对不缩）、r400 下持平 → 未采用，profile 存 `experiments/fn_iq3s/expert-profile-knapsack.bin`。`--expert-cache-per-layer` +0.23% 持平，不采用。下一步：micro-PR（#7841 αβ tiling/#7796 2560 展开）→ DENSE_I8（长 prefill）→ 整层常驻/融合。
+
+
 **先读 §0.9（排序 v3）**：Qwen4 的 70–80→~104 台阶来自省显存/草稿瘦身、dense/HC 微内核、dense prefill int8、Knapsack 排序，不只是第三轮 RT；DFlash2 已在 0.1.83 重测（同 build −8.2%），不再优先。按 §0.9D 排序列出：
 
 1. `STRATA_IQ3S_MT1=1` — 本机 AMD no-op（`cpu_gather_fast` 仅 Intel），已排雷；不要重复测。

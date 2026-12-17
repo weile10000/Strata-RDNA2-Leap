@@ -517,6 +517,13 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **决定**：不把 knapsack profile 写进 canonical `upstream0183-auto.json`（共享增益、相对差距不缩；r400 下无益）。profile 与生成脚本已收进 `experiments/fn_iq3s/expert-profile-knapsack.bin` / `make_knapsack_profile.py`，可用 `--expert-profile <该文件>` 覆盖做 target 专属实验。
 - 观察：重启后 auto-shrink 的槽数不稳定（曾见 3487 / 3724 / 3911–4004），同一配置不同 run 的槽数会变，影响 r400 的 ABBA 对比；r1600 的 2918 槽稳定。
 
+## 0.24 重启后补充：r400+knap 无差异；--expert-cache-per-layer 持平
+
+- **重启后健康态**：64-token（r1600 claim）mtp 4.108、T4 58.75、44.73 tok/s。r400 的 auto-shrink 落到 3944 槽/7.53 GiB 且健康（mtp 4.24、52.39 tok/s）——每次 run 的槽数在 3487 / 3724 / 3911–4004 间变。
+- **r400 old-vs-knap 384 ABBA**（`bench-fn/fnknap-abba384-r400d/`，首轮 slow-mtp 已作废）：old 55.53/56.25（中位 55.89）vs knap 56.22/55.23（中位 55.72）→ 无差异；hit 67.1%→68.7%，tok/s 没变。r400 下 knap **不采用**（canonical 不变）。
+- **`--expert-cache-per-layer`（claim 臂，默认 1600 reserve）**：64-token base 50.61 → perlayer 51.17；hit 15034/7887（65.59%）→ 15114/7807（65.94%）；输出一致。384 ABBA（`bench-fn/fnperlayer-abba384/`）：base 52.36/52.29（**52.325**）vs perlayer 52.43/52.46（**52.445**）→ **+0.23%（噪声内）**，hit 62.73%→62.79%，1718 输出一致。→ **不采用**（离线模拟 +0.58pp 也没换来 tok/s）。这次 auto 槽数 3349/3340 vs 3312/3312，仍不稳。
+- 剩余（§0.22 计划）：micro-PR 挑 1 项 FN 2560 重做 → DENSE_I8（长 prefill）→ 整层常驻/融合。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。
