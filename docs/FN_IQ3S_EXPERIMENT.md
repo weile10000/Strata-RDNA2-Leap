@@ -595,7 +595,8 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
   - **convab**（`STRATA_FUSE_CONVAB=1`，把 GDN 的 conv 与 a/b 投影合一个 launch；上游 gfx1201 是 −0.3%）：块1 base 66.62/67.29 → convab 68.17/68.90；块2 base 69.06/68.82 → convab 69.08/69.72。合并 4+4：base 中位 67.955 → convab **68.99 = +1.5%**，且 4 个 convab 轮全高于 4 个 base 轮（符号检验 p≈1.4%）。**写进 canonical env**（`STRATA_FUSE_CONVAB=1`）。输出 token 一致（64-token 冒烟逐字相同）。
   - qdedup：单轮持平，无 ABBA，不采用。
 - 备注：本轮多次出现 `arena FAILED` 轮 → 按 QC 作废并用新进程重试（有效轮都是 `arena ok`）。
-- 下一步：继续 base 非专家融合（剩余待筛开关：route_w64、l2_pf、fuse_head_gr、qsa_attn_batch64、qsa_split_attn、sh_stream…；或将 convab 的思路扩到 QSA 的 conv 类融合）。
+- **第二轮开关（64 单轮 base 64.24）**：route_w64 64.56、qabatch64 64.45（持平，未 ABBA）；l2_pf 63.56、fuse_head_gr 63.66（略低）；qsplitfuse 59.84、shstream 53.87（−17%，弃）；shforklate 66.51（+3.5%）→ 384 ABBA 两块：块1 base 68.83/69.39 → 69.73/69.66（+0.85%，但 base1 槽 3896 少），块2 base 69.88/69.34 → 69.0/70.29（0%）。合并 +0.5% 且不一致 → **不采用**。
+- 本轮只有 convab 过门（+1.5%，4+4 全正）。下一步可继续筛剩余开关 / 把 convab 思路扩到 QSA，或对 megakernel 补 Q4_K/Q6_K GEMV（工程量大）。
 
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
