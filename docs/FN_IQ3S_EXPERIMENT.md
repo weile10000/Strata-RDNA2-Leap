@@ -353,6 +353,33 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - 转换器：上游 `mtp_rt.py` 与旧安装 diff 仅把 2560/640/512 泛化到 Qwen4 的 2048/512/256 形状（+7/-1 行），对 Flash-Next 输出不变；上游 setup 仍 `mtp_pack.py --experts q2_0` → `mtp_rt.py`。本机 `mtp-q2_0.gguf.report.json` 也记为 q2_0。没有找到 tuned MTP 一类替代权重。
 - 结论：**MTP 权重是上游 v0.2.33 的 pinned 最新版**（且与当前 HF 最新 revision 的权重一致）；没有可升级的新 MTP 权重。可调的只是运行时参数：`--mtp-q4 all|proj|head`（未测）、`--mtp-draft-vocab en`（未测）、`--spec`/`--spec-min-p`。
 
+## 0.11 原排序实测（一）：IQ3S_MT1 / --mtp-q4 all / HC_REQ8（2026-12-17 下午晚）
+
+统一条件：`build-fn-iq3s/strata.exe`（分块大页 + `STRATA_FN_IQ3S_AUTO=1`，同一 patched build）、`upstream0183-auto.json` 为 base（auto policy：RDNA2 preset 0、pcie-frac 0.40）、384-token prompt_long_code、greedy、每轮新进程；ABBA 交替。此段时间宿主比早前慢（base 48–50 tok/s，早前 61–62），**只做同时段对比**，并用 gate/up 作为噪声协变量。脚本 `experiments/fn_iq3s/bench_abba.py`；日志 `bench-fn/flag-*`。
+
+### A. `STRATA_IQ3S_MT1=1` — 本机 AMD 是 no-op（不是有效负结果）
+
+- 4 轮 ABBA：base 50.39 / 49.47（中位 49.93），flag 46.93 / 49.14（中位 48.04），表观 −3.8%。
+- **结论：无效应**。`native_expert.cpp::native_gu_mt_min` 的 `iq3s_one` 要求 `cpu_avx2_ok() && !cpu_avx512_ok() && iq256_gather_setting() != 0 && cpu_gather_fast()`；`expert_layout.cpp::cpu_gather_fast()` 先检查 CPUID vendor 必须 **GenuineIntel** 且带 AVX-VNNI 等，本机是 AuthenticAMD Ryzen 5 5600X → 直接 false，`STRATA_IQ3S_MT1=1` 改变不了 `mt_min`。上表差异只是噪声，不应记作该开关变慢。
+- `STRATA_IQ_MT_MIN=1`（另一个更宽的开关，直接设 mt_min，无 vendor 门）未测；上游记录在 Ryzen 7600 AVX-512 上 −1..−3%，在 AMD AVX-2 上更可能无益，不建议优先。
+
+### B. `--mtp-q4 all` — 初步正向 +1.9%（两块均正）
+
+- 日志确认生效：`strata mtp: --mtp-q4: 10 projections as Q4_0 (37.3 MiB)`；`draft head over 106299 tokens as Q4_0 (146.0 MiB read per step, was 212.9)`。
+- 2×4 ABBA（块 1 `base,flag,flag,base` = 49.02 / 49.57 / 47.43 / 46.32；块 2 `flag,base,base,flag` = 48.71 / 48.58 / 47.88 / 50.49）：**base 中位 48.23**，**flag 中位 49.14** → 中位 **+1.9%**、均值 **+2.3%**；两块的均值差 +1.7% / +2.8%（都正）。
+- 机制对得上：MTP drafting 中位 **7.64→6.18 ms/轮**；接受率中位 0.793→0.804；tokens/round 3.225→3.16；槽位中位 2887→2889（基本不变）；gate/up 中位 27.04→26.02 ms（宿主噪声）。两块各有 1 次 `cudaHostRegister of the whole arena FAILED`（共 2 次）已作废并在新进程重试成功；最终 8 轮全部 valid、无残留。
+- **判定：有希望（~+2%，两块同向，机制清楚），但幅度小且尚未质量门禁/未追加更多轮**；先列“候选待确认”，不改 profile。下一步可再跑一块 + 质量评测，并拆 `--mtp-q4 proj` / `head` 看收益来源。
+
+### C. `STRATA_HC_REQ8=1` — 首块 −2.2%，接受率略降
+
+- 日志确认生效：`STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, 675 MiB`；原来的 `STRATA_HC_Q8=1: 0.62 GiB ... Q8_0 hyper-connection` 变为 0.00 GiB。槽位 2731/2778 → 2917/2994（约 +180）；gate/up 28.15/26.44 → 25.05/25.86 ms。
+- 4 轮 ABBA：base 48.63 / 48.55（中位 48.59），flag 48.04 / 46.97（中位 47.51）→ **−2.2%**；接受率 0.820/0.792→0.787/0.788，tokens/round 3.32/3.24→3.22/3.23；虽槽位变多但接受率略降，净负。
+- **判定：首块为负，不优先；** 只有一块（n=2/arm），若后续要翻案先跑 reverse block。
+
+### D. 下一步
+
+按 §0.9D 的下一项是第 4 项（`STRATA_IQ_PREFETCH` 1024/4096 等，低预期）；同时最值得追加的是 `--mtp-q4 all` 的确认块 + `proj`/`head` 拆分 + 质量门禁（目标已校验草稿，但需实测确认）。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
-§0.6–0.10 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in、分块大页补丁、Qwen4 早期台阶复盘（§0.8）、DFlash2 在 0.1.83 重测（§0.9）、MTP 权重版本核验（§0.10）。下一步按 §0.9D 的 1→10 顺位做 ABBA（第 1 项 STRATA_IQ3S_MT1=1 已待启动）；DFlash2 不优先；租约/RG 仍未移植，4 个开关仍不默认启用。
+§0.6–0.11 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in、分块大页补丁、Qwen4 早期台阶复盘（§0.8）、DFlash2 0.1.83 重测（§0.9）、MTP 权重核验（§0.10）、原排序前三项实测（§0.11：MT1 本机 no-op；`--mtp-q4 all` 初步 +1.9% 两块同向；`HC_REQ8` 首块 −2.2%）。下一步按 §0.9D 继续，先把 `--mtp-q4 all` 追加块/质量门禁，再做 IQ_PREFETCH 等；DFlash2 不优先；租约/RG 仍未移植，4 个开关仍不默认启用。
