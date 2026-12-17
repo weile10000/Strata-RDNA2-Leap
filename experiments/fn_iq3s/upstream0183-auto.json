@@ -47,7 +47,8 @@
     "STRATA_TSUM": "1",
     "STRATA_ADAPT_FETCH": "1",
     "STRATA_PIN_BY_NEED": "0",
-    "STRATA_FN_IQ3S_AUTO": "1"
+    "STRATA_FN_IQ3S_AUTO": "1",
+    "STRATA_FUSE_CONVAB": "1"
   },
   "reasoning_budget_tokens": 2048,
   "reasoning_loop_recovery": "stop"

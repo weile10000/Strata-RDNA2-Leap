@@ -583,6 +583,20 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - 结果：canonical base 现在 **≈68.1 tok/s**（本时段 384-token ABBA）；§0.21/§0.23 的「未写进 canonical」结论以本节为准。
 - 接下来：非专家融合（改善 base 的 launch 开销；base 的 T4 window graph = **2094 nodes**，见 §0.28 的 dump）。
 
+## 0.31 base 非专家融合第一轮：未测过的 verify 融合开关筛选；`STRATA_FUSE_CONVAB=1` 采用（+1.5%）
+
+- **背景**：base T4 window graph 2094 nodes（§0.28 dump：quantize 145、wait 144、bf16 mmvf 122、native_mmvq ~300、gr_q8_fast 192、native_gu/down 192、gdn kernels 36×5、…）。先把 verify.cpp 里**从未在 FN 测过**的现成融合开关全部过一遍（比新写 kernel 便宜）。
+- **MEGAKERNEL 先查了**：`STRATA_MEGAKERNEL=1` 是已有的 per-layer persistent GDN dense chain（`megakernel_gdn.cu`，q8_1→qkv+z+ab→conv+norm→rec+outnorm+q8→out proj 一个 kernel，HIP）。但 `use_mk` 要求 `wqkv->native_type == wg->native_type == wout->native_type == 8`；实测 FN 是 **14/12/8**（qkv Q6_K、gate Q4_K、out Q8_0）→ use_mk 永远 false（加 debug 确认，节点数 2094 不变）。要用得给 megakernel 补 Q4_K/Q6_K 的 GEMV，先放下。
+- **64-token 单轮初筛**（base 61.9）：qfuse 63.16、sidemix(2) 47.19、dfbranch 48.03、qdedup 61.61、lfuse 66.02、headmix 64.48、convab 64.86。→ sidemix/dfbranch 大跌（~−22%，不 ABBA 直接弃）。
+- **384 ABBA（同块比较；跨块 base 漂移大，不能合并 base）**：
+  - lfuse：base 70.39/70.27 → 68.61/68.59 → **−2.5%，弃**（64 单轮的 +6.7% 是噪声）。
+  - qfuse：base 68.02/69.78 → 69.39/68.19 → 持平，不用。
+  - headmix：base 69.31/69.43 → 69.59/70.12 → +0.6%，噪声内，不用。
+  - **convab**（`STRATA_FUSE_CONVAB=1`，把 GDN 的 conv 与 a/b 投影合一个 launch；上游 gfx1201 是 −0.3%）：块1 base 66.62/67.29 → convab 68.17/68.90；块2 base 69.06/68.82 → convab 69.08/69.72。合并 4+4：base 中位 67.955 → convab **68.99 = +1.5%**，且 4 个 convab 轮全高于 4 个 base 轮（符号检验 p≈1.4%）。**写进 canonical env**（`STRATA_FUSE_CONVAB=1`）。输出 token 一致（64-token 冒烟逐字相同）。
+  - qdedup：单轮持平，无 ABBA，不采用。
+- 备注：本轮多次出现 `arena FAILED` 轮 → 按 QC 作废并用新进程重试（有效轮都是 `arena ok`）。
+- 下一步：继续 base 非专家融合（剩余待筛开关：route_w64、l2_pf、fuse_head_gr、qsa_attn_batch64、qsa_split_attn、sh_stream…；或将 convab 的思路扩到 QSA 的 conv 类融合）。
+
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
