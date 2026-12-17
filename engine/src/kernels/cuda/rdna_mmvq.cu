@@ -23,6 +23,7 @@
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #include "strata/kernels/hip_unsloth_dp4a.hpp"
+#include "rdna_side_q8.cuh"   // FN Q8_0 sideways GEMV (STRATA_SIDE bit 1, gfx103x)
 #endif
 
 namespace strata::kernels {
@@ -36,6 +37,8 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_side_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_side_on();
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
@@ -553,6 +556,11 @@ bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_
     return true;
 }
 
+bool rdna_side_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    return side::mmvq(type, w, xq, y, n_in, n_out, ncols, stream);
+}
+bool rdna_side_on() { return side::on(); }
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -562,6 +570,8 @@ bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) {
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_side_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_side_on() { return false; }
 
 #endif
 
