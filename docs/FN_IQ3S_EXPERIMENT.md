@@ -505,6 +505,15 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 
 注：静态热集 pin/LFU（§0.19 模拟 LRU+pin40 61.8% vs 58.9%）也在上面第 1 项旁边，仍未实现。
 
+## 0.23 Knapsack 目标专属 expert profile（2026-12-17 晚）
+
+- **做法**：用 `bench-fn/route-base.txt`（prompt_long_code 384-token 的 5712 条 layer-window routing）统计每个 (layer,expert) 的 routed-row 次数 `freq`；用 `E:\Strata-data\packs\sc117_iq3_s\native_experts.txt` 的 per-layer blob_bytes（7 档 1.51–2.66 MB）做 hits/bytes 密度排序，写 STRP 48×512 / 24576 pairs profile：`bench-fn/expert-profile-knapsack.bin`（row-freq 密度）、`expert-profile-knapsack-win.bin`（window-hit 密度）。脚本 `bench-fn/sim_knapsack.py`、`make_knapsack_profile.py`。没有改 `terminal/tools/make_profile.py`（端口 #8213 的 knapsack 仍未做）。
+- **离线模拟**（route-base、per-layer LRU 配额）：2906 槽 old 55.39% → knap 55.65%；3487 槽 61.01% → 61.33%（+0.3pp）。配额 old 29–78 → knap 40–96（2906）。
+- **64-token smoke**（`STRATA_FN_RESIDENT=1 STRATA_FN_CLAIM=1`）：old 49.51 tok/s（14.49 hit / 8.25 miss）→ knap **51.17**（15.09 / 7.65）→ knapwin 50.06（15.03/7.71）；输出 315 与 old 逐字一致（`bench-fn/fnknap-smoke64/`）。
+- **384 ABBA claim 臂（old vs knap，reserve 1600）**：old 50.67/50.75（中位 50.71）→ knap **51.48/51.45（51.465）= +1.49%**，两轮 knap 都高于两轮 old；输出 1718 逐字一致；hit 88702→90707、miss 9.93→9.53(−3.8%)（`bench-fn/fnknap-abba384a/`）。
+- **384 ABBA base 臂（无 resident）**：old 63.50/64.28（63.89）→ knap 64.91/65.94（65.425）= **+2.4%**（`bench-fn/fnknap-abba384-base/`）。→ claim/base 从 −20.6% 到 −21.3%：**Knapsack 对两臂都是共享增益，没缩小 resident 相对差距**；只作候选，**未写进 canonical upstream0183-auto.json**。
+- **reserve400+knap 复核被环境/auto-shrink 抖动打断**：r400 的 auto shrink 有时落在 **3719–3814 槽（7.11–7.12 GiB，写后 free 300–311 MiB < need 810）** 而不是 3487（6.67 GiB）→ mtp drafting 26 ms（正常 4.1）→ ~39 tok/s，old/knap 两臂都慢（`fnknap-abba384-r400`、`-r400b`、`fnknap-r400-state`）。按 mtp>10ms invalid QC 全部作废；待重启/健康态后再补 r400 old-vs-knap ABBA。**重启前结论以 reserve 1600 的 ABBA 为准。**
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。
