@@ -574,6 +574,15 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **Q8 结果（canonical env，ABBA）**：off 51.27/51.30（tok 49.3/48.78） vs persist **52.40/52.31**（48.62/48.72）→ **+1.1 ms 更慢**。输出 token 与 off 逐字一致；Q8 自检 max rel 1.9e-7，T=1..5 通过、T=6 timeout。HC 相位：off 3.74 ms（hc0/hc1 GDN 2.84+QSA 0.90）→ persist 2.52（hc-read0 1.94+0.58，注：相位归属变了，总时长才算数）。
 - **结论**：bf16 的 persistent HC read 确实赢 1.57 ms，但 canonical 的 Q8 专用读（3.74 ms）比 bf16 默认（5.87 ms）少 2.1 ms，且 persistent Q8 分支（朴素 block_q8_0 读取、16 lane 跨 4 个 34B block）比专用 `gr_down_q8_fast`/`gr_up_q8_fast` 慢 ~2.7 ms，净 +1.1 ms。**不采用**（默认仍关；代码留 opt-in `STRATA_HC_PERSIST=1` + Q8 支持）。下一步若继续 fusion：persistent Q8 的 block 读取要像专用 fast kernel 那样协作加载/合并（q8_four 式），否则 fuse 赢不过专用读。
 
+## 0.30 共享收益并入 canonical base：`--vram-reserve-mib 400` + Knapsack profile（补 base 臂 ABBA）
+
+- 转向「同时改善 base 的非专家融合」前，先把文档里已确认但没写进 canonical 的共享项落实（canonical = `experiments/fn_iq3s/upstream0183-auto.json`，默认 base 臂）：
+  1. **`--vram-reserve-mib 1600 → 400`**（§0.21 已量，当时“不写进 canonical”）。健康态 base 384 ABBA（无 `STRATA_FN_RESIDENT`）：r1600 63.64/64.15（中位 **63.895**） vs r400 66.34/66.48（**66.41**）= **+3.9%**；槽 3356/3343 → 3960/3920；mtp 4.30–4.37 ms。写入 canonical。
+  2. **`--expert-profile` → `experiments/fn_iq3s/expert-profile-knapsack.bin`**（§0.23 的共享 knapsack 表；§0.24 的 r400 复测只做了 claim 臂 →「无益」不覆盖 base）。补 **base 臂 r400** 384 ABBA（canonical 其它不变，仅加 `--expert-profile ...knapsack.bin`）：old 66.51/66.39（**66.45**） vs knap **67.80/68.37（68.085）= +2.5%**；槽 4019/4019 → 4107/4054（knap 的初始 fill 排序把槽用得更满，记录）。
+- 已在 canonical 的共享项：`STRATA_TSUM=1`（§0.25）、`STRATA_ADAPT_FETCH=1` + `--adapt-every 1`（auto `--pcie-frac 0.40`）、`STRATA_HC_Q8=1`、`STRATA_HIP_PROMPT_F16=1`、`STRATA_ROCBLAS_TUNING`、`STRATA_ROUTE_TAIL_SKIP=0`、`STRATA_PIN_BY_NEED=0`、`STRATA_FN_IQ3S_AUTO=1`。
+- 结果：canonical base 现在 **≈68.1 tok/s**（本时段 384-token ABBA）；§0.21/§0.23 的「未写进 canonical」结论以本节为准。
+- 接下来：非专家融合（改善 base 的 launch 开销；base 的 T4 window graph = **2094 nodes**，见 §0.28 的 dump）。
+
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
