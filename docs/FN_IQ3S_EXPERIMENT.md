@@ -427,6 +427,7 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **验证**：重编通过。64-token base vs `STRATA_EXPERT_V2=1` 输出 token 序列逐字一致、无重试。384-token 单块 ABBA：base 64.78 / 63.35（中位64.07），flag 62.68 / 62.80（中位62.74）→ **−2.07%**；wait 均值 15.057→15.180 ms，CPU pool 的差异主要是同一窗口路由的 distinct experts/round 波动。4/4 valid、无重试。**不采用为默认**，仅保留作后续 FN 专用常驻/直读内核的代码基础。
 - **排除两个现成旁路**（同一 build/profile，384-token，opt-in env）：`STRATA_EXPDEC=1` 中位 base63.19 → flag22.38 tok/s（大幅退化，4/4 valid；不能用于 gfx1030 FN）；`STRATA_EXP_MODE=2`（AMD R2 两行/warp）base62.925 → flag62.765（约−0.25%，持平/噪声；有2次 arena FAILED 重试，最终4/4 valid）。结论：现有通用 grouped/NativeExpert 内核（无论默认/EXPDEC/AMD R2）都无法提供 R3 级 CPU-free 加速，继续在这层微调没有意义。
 - **全 GPU 直读复核**：把 FN 六格式多列内核用于 `STRATA_EXPERT_V2=1`（修复前等价于扩展路径）+ `--pcie-frac 1 --pcie-mode direct`，本轮384-token单样本 **38.51 tok/s**（通用直读37.50；base64.05），仍远低于当前 CPU+GPU 平衡的63–65。说明 FN 16GB 下只搬“专家格式”不能替代 R3 的常驻/直读/LRU+整层重叠：讨论中的 `--pcie-frac 1` auto(copy staging) 也只有51.57。
+- **`ADAPT_FETCH` 与 direct 的接线限制**：源码 `ExpertDispatch::fetch_can()` 要求 `plan->pcie_mode==2`。因此当前所谓 read-through 准入只在 auto（mode2：GPU copy kernel 先把 host blob 写进 VRAM slot，再计算）成立；mode1 direct 只是 GPU shader 直接读 host 地址，读完不会留卡。另有计时口径：`verify window wait for rings` 与 `pool` 是串行累加（verify.cpp:5982–5983），不是重叠；CPU pool 不能在现有每层 host 往返结构里被隐藏。
 - **下一步硬骨头**：把专家执行从“每次 grouped 启动 + CPU pool 承担60% misses”改为 R3 模式：GPU 直接读 pinned host RAM（`RR` 风格）或常驻槽（`RT/LRU`），并把多列寄存器会话扩展到 FN 六种格式；之后才是整层常驻/phase overlap。
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
