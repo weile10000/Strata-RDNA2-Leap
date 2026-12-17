@@ -42,9 +42,10 @@
 
 - §0.25 **micro-PR 复核**：3 个 PR 对 FN 2560/HIP 不适用（#7796 已有 2560/2048 分支；#7841 只在 n_tok>8、我们的 T=4；#7834 是 CUDA SM80 TC）。但 HIP 已有等价 stage-once 路径由 `STRATA_TSUM=1` 打开：384 ABBA claim 52.31→54.03 (+3.29%)、base 64.84→67.09 (+3.47%)，T4 52.98→51.64；`STRATA_TSUM=1` 已写进 `upstream0183-auto.json` env。**非 bit-exact**：384 在 token 117 分叉（123/384 相同），确定性；质量门禁未跑。
 - §0.26 **DENSE_I8 移植（opt-in，未解正确性）**：拷贝 dense_i8.cu/.h + CMake + gemm.hpp i8_buf_/w_scratch_once_ + f16_inplace hook + CHECK 参考。prefill 311 tokens 2692→651ms (4.13×) 但输出全 0；CHECK #0 正常 (rel 4.4e-3) 之后多 nonfinite；SKIP_K / 仅 K=2560 / TSUM=0 都仍全 0。默认关（upstream0183-auto.json 无 DENSE_I8），不启用。
+- §0.27 **DENSE_I8 根因已修，但收益归零、不启用**：`f16_inplace` 漏 `if (!done)` → dense_i8 后 rocblas/cublas 又用已被覆盖成 int8 的 W 重算 → NaN → token 0 全 0；恢复守卫。补 `STRATA_DENSE_I8_F32O=1`。修后 311-token 输出与 base 逐字一致、CHECK=40 全有限 (rel 3.9e-3–4.2e-2)；**4.13× 是错路由假象**（expert streamed 13577→427）。健康态 ABBA：T=311 base 2781.5 vs d8 2770 ms（−0.4%，噪声内）；T=1247 base 4008.5 vs d8 4043.5（+0.9% 更慢）；F32O/filter 组合仍 +0.6%。gdn 快 (−40) 被 qsa proj (+47) 抵消。默认仍关，不进 profile。**下一步只剩整层常驻/融合 / 换 copy 机制（wait copy 占 prefill 47–72%）**。
 ## 3. 下一步
 
-**§0.24 之后**：Knapsack 目标 profile（目标 prompt 的 hits/bytes 密度）在 claim 臂 384 ABBA +1.49%（base 也 +2.4%，相对不缩）、r400 下持平 → 未采用，profile 存 `experiments/fn_iq3s/expert-profile-knapsack.bin`。`--expert-cache-per-layer` +0.23% 持平，不采用。下一步：micro-PR（#7841 αβ tiling/#7796 2560 展开）→ DENSE_I8（长 prefill）→ 整层常驻/融合。
+**§0.27 之后**：Knapsack / per-layer / micro-PR / `STRATA_TSUM=1` / DENSE_I8 都已收尾。DENSE_I8 正确性已修但端到端 prefill 无收益（§0.27，不启用）。**下一步只剩整层常驻/融合**（非专家 18.1 ms/窗的 launch 开销）或换 copy 机制 / 降低 PCIe 字节（wait copy 占 prefill 47–72%）。
 
 
 **先读 §0.9（排序 v3）**：Qwen4 的 70–80→~104 台阶来自省显存/草稿瘦身、dense/HC 微内核、dense prefill int8、Knapsack 排序，不只是第三轮 RT；DFlash2 已在 0.1.83 重测（同 build −8.2%），不再优先。按 §0.9D 排序列出：

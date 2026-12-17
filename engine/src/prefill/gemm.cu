@@ -137,8 +137,11 @@ __global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restr
 #endif
 }  // namespace
 
+static bool g_f16_range_host = false;   // the host's copy of g_f16_range_on_g (dense_i8 F32O must leave the FP16 rows for it)
+
 void gemm_set_f16_range(bool on) {
 #if defined(__HIPCC__)
+    g_f16_range_host = on;
     const int v = on ? 1 : 0;
     if (cudaMemcpyToSymbol(g_f16_range_on_g, &v, sizeof v) != cudaSuccess) {
         std::fprintf(stderr, "prefill gemm: setting the FP16 range check failed: %s\n", cudaGetErrorString(cudaGetLastError()));
@@ -1715,12 +1718,18 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
                             CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &zero, ref, CUDA_R_16F, (int) N,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                "cublasGemmEx f16 (STRATA_DENSE_I8_CHECK reference)");
-        done = strata_dense_i8_f16o(X, const_cast<uint16_t*>(W), Y, T, N, K, ldy, b, stream_);
+        // (STRATA_DENSE_I8_F32O=1): an output that would be widened is written as FP32 by the int8 kernel itself (the
+        // same FP16-rounded values); not with the debug passes that read the FP16 rows (STRATA_DBG_NAN, the range check,
+        // the I8_CHECK report)
+        static const bool dbg_nan_i8 = std::getenv("STRATA_DBG_NAN") != nullptr;
+        const bool f32o = strata_dense_i8_f32o_on() && !dbg_nan_i8 && !g_f16_range_host && ref == nullptr;
+        done = strata_dense_i8_f16o(X, const_cast<uint16_t*>(W), Y, T, N, K, ldy, b, stream_, f32o);
         if (done && ref != nullptr) strata_dense_i8_check_report(ci, ref, Y, rr, T, N, K, ldy, stream_);
+        if (done && f32o) return;   // already FP32
     }
 #endif
 #if defined(STRATA_ROCBLAS_AVAILABLE)
-    done = try_rocblas_f16o(rocblas_state_, X, W, Y, T, N, K, ldy);   // the table's kernel for this shape, if any
+    if (!done) done = try_rocblas_f16o(rocblas_state_, X, W, Y, T, N, K, ldy);   // the table's kernel for this shape, if any
 #endif
     if (!done) {
         ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &one, W,

@@ -543,6 +543,20 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **诊断**：`STRATA_DENSE_I8_CHECK` 对比（前 128 行 FP16 参考）：#0 T=311 N=320 K=10240 rel_l2 4.4e-3 正常，之后多数 shape nonfinite（如 N=10240 K=2560、N=6144 K=2560、N=320 K=10240 …）。SKIP_K 实验：skip 10240,320 时前两个（N=10240 K=2560 / N=6144 K=2560）通过（rel 7.8e-3 / 6.9e-3），但 output 仍全 0；只让 K=2560 走 dense 也是全 0；`STRATA_TSUM=0` 无变化。check 的 cublas 参考可能受 HIP `set_stream` 不更新 cublas handle 的竞态影响（分支里 cublasSetStream 只在 init；set_stream 的 #if 排除了 HIP），故 rel 结果只作线索。
 - **结论**：代码在，opt-in（默认 0 未写进 upstream0183-auto.json，默认路径行为不变）；**未解决 correctness，不启用**。下一步要查：dense_i8 在 0.2.33 的 f16_inplace 路径下的真实 failure（优先做无 cublas 的纯数值对拍，避免 CHECK 的 stream 竞态干扰），或看 0.1.73→0.2.33 gemm 差异。
 
+## 0.27 DENSE_I8 正确性根因：f16_inplace 漏了 `if (!done)`；修后 4.13× 消失，端到端 prefill 无收益
+
+- **根因（1 行）**：移植 `f16_inplace` 时把参考的 `if (!done) done = try_rocblas_f16o(...)` 写成了 `done = try_rocblas_f16o(...)`。dense_i8 成功（done=true）后，rocBLAS（有解 shape）或末尾的 `cublasGemmEx`（无解 shape）又会拿**已被 dense_i8 原址覆盖成 int8 的 W** 再算一遍，盖掉正确输出 → 多数非有限 → greedy argmax 全是 token 0（`output : 0 0 …`）。**CHECK #0 当时正常**是因为 check_report 先 `hipStreamSynchronize` 并在 rocblas 覆盖前算完；#1 起 X 已 NaN → 全部 nonfinite（之前 “stream 竞态” 的猜测不成立：本路径 init_external 后没有改 stream）。修：恢复 `if (!done)`。
+- 同时补上参考里漏移植的 `STRATA_DENSE_I8_F32O=1`（`gemm.cu`：int8 kernel 直接写 FP32 输出，省掉 `widen_rows_f16`；带 DBG_NAN / F16_RANGE / CHECK 参考时禁用；新增 host 侧 `g_f16_range_host` 标志）。
+- **修复后验证**（311-token `prompt_agent_multi`，16 new）：`output :` 与 base 逐字一致（`198 332 … 264`，85 字符）；`STRATA_DENSE_I8_CHECK=40` 全有限，rel_l2 3.9e-3～4.2e-2（例 320×10240 4.4e-3、10240×320 3.7e-2、10240×2560 7.9e-3、6144×2560 7.1e-3、2560×6144 4.0e-2）；rc=0、engine 0.1.83、arena/large-page/无 preset 均通过、无残留。
+- **“4.13×” 是假象**：错路由（hidden NaN）下 prompt 的 expert 流式数从 13577 崩到 427（resident 2211→53），不是 dense_i8 省的。修后同 prompt prefill：base 2692/2868 ms → d8 2871 ms；`STRATA_PREFILL_TIMING=1` 显示 wait copy 占 72%（13.7k expert 走 PCIe）——dense GEMM 只占小头（T=311 时 4–6%；T=1247 时 47%）。
+- **健康态 ABBA（重启后；每轮核对 mtp drafting < 10 ms）**：
+  - T=311（prompt_agent_multi，16 new，timing）：base GPU timeline 2845/2718（中位 2781.5） vs d8 2779/2761（2770）→ **−0.4%**（另一对 base 2740 vs d8 2856，无差异）。输出逐字一致。
+  - T=1247（4× 重复 prompt，8 new）：base 3993/4024（4008.5） vs d8 4034/4053（4043.5）→ **+0.9% 变慢**。分相位（base→d8）：gdn 231.5→197.5（−34，attn_qkv 10240×2560 + attn_gate 6144×2560）、gdn out proj 49→37（−12，ssm_out 2560×6144），但 qsa proj 95→140（+45；该相位含 attn_k/v 512×2560、attn_q 12288×2560、attn_output 2560×6144）、hc read up 46→71.5（+25.5，N=10240 K=320）、hc read down 49→53（N=320 K=10240）。
+  - 打开 `STRATA_DENSE_I8_F32O=1`：gdn 189、gdn out 36、hc up 48–50（省回 ~23），但 qsa proj 139–143 不变 → 仍无净收益（总 4102/4387 vs base 4037/4203，噪声内不赢）。
+  - 过滤（F32O + `MIN_N=1024` + `SKIP_K=320`，日志确认 env 生效）：base 3976/3998（3987） vs combo 4005/4017（4011）→ **+0.6%**；gdn 191（−40）仍被 qsa proj 142（+47）抵消。滤掉 N=512 的 k/v 后 qsa proj 的损失仍在，指向 N=12288 的 attn_q 或 attn_output（未再细分）。
+  - 作废轮：x4 连跑 4 轮后 GPU 进慢态（mtp drafting 44–48 ms、各 compute 相位 ~8×、wait copy 被掩盖）→ 按 QC 作废；重启后健康（mtp 2.96–4.27 ms）。慢态期间 “d8 9.7s vs base 4.2s” 不可引用。
+- **结论**：DENSE_I8 正确性 bug 已修（默认仍关、未写 canonical profile）；**修好后不再有 prefill 收益**，长 prompt T=1247 也略慢。不启用。`STRATA_DENSE_I8_F32O` 保留 opt-in。下一步只剩整层常驻/融合（非专家 18.1 ms/窗的 launch 开销）或换 copy 机制/降低 PCIe 字节（wait copy 占 prefill 47–72%）。
+
 
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
