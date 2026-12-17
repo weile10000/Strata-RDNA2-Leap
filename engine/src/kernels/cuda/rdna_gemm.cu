@@ -1,5 +1,6 @@
 // rdna_gemm.cu - see rdna_gemm.hpp
 #include "strata/kernels/rdna_gemm.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
@@ -28,8 +29,17 @@ int block_bytes(int ty) { return ty == 8 ? 272 : ty == 12 ? 144 : ty == 13 ? 176
 bool fine(const char* w) { const cudaError_t e = cudaGetLastError(); if (e == cudaSuccess) return true; std::fprintf(stderr, "strata rg: %s: %s\n", w, cudaGetErrorString(e)); std::exit(1); }
 }  // namespace
 static bool g_old_experts = false;   // the check runs the old kernels
+namespace {
+// Only RG bit 1 (dense Q8_0 output projections, checked by rdna_gemm_native) has a verified fit for the
+// IQ3_S Flash-Next pack.  The HC, routed-expert and QSA broadcast kernels still encode q4_lite shapes and
+// expert formats; mask them out instead of letting a combined mask reach an unsupported exit path.
+constexpr bool q4_broadcast_geometry = [] {
+    const auto& g = strata::core::kCompiledGeometry;
+    return g.n_embd == 2048 && g.n_layers == 40 && g.hc_lr == 256 && g.n_expert == 256 && g.n_expert_used == 8 && g.n_ff == 512;
+}();
+}  // namespace
 int rdna_gemm_bits() {
-    if (g_old_experts) return 0; static const int want = [] { const char* e = std::getenv("STRATA_RG"); return e ? std::atoi(e) : 0; }(); static int ok[8] = {};
+    if (g_old_experts) return 0; static const int want = [] { const char* e = std::getenv("STRATA_RG"); int v = e ? std::atoi(e) : 0; return q4_broadcast_geometry ? v : (v & 1); }(); static int ok[8] = {};
     if (want == 0) return 0; const int d = dev_now();
     if (ok[d] == 0) { hipDeviceProp_t p{}; ok[d] = hipGetDeviceProperties(&p, d) == hipSuccess && gfx_arch_is_gfx103x_i8(p.gcnArchName) ? 1 : -1; if (ok[d] > 0) std::fprintf(stderr, "strata rg: GPU %d: prompts on the broadcast int8 products (STRATA_RG=%d)\n", d, want); }
     return ok[d] > 0 ? want : 0;

@@ -8,6 +8,7 @@
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/rdna_prog.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/dflash2.hpp"   // Df2Prog (STRATA_SIDE & 64)
 #include <cstddef>
 #define GGML_COMMON_DECL_CUDA
@@ -40,6 +41,17 @@
 #endif
 
 namespace strata::kernels {
+
+namespace {
+// rdna_prog.cuh / rdna_prog2.cuh are compiled for the 40-layer Qwen4 q4_lite shape.  Their kernels are still in
+// this translation unit when the engine is built for flash_next; never let STRATA_SIDE legacy bits feed an IQ3_S
+// pack to them.  Flash-Next experiments must enter through their own geometry-checked path instead.
+constexpr bool legacy_q4_resident_geometry = [] {
+    const auto& g = strata::core::kCompiledGeometry;
+    return g.n_embd == 2048 && g.n_layers == 40 && g.n_head == 16 && g.n_head_kv == 2 && g.ssm_v_heads == 32 &&
+           g.hc_lr == 256 && g.n_expert == 256 && g.n_expert_used == 8 && g.n_ff == 512;
+}();
+}  // namespace
 
 bool rdna_q6k_enabled();
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -630,9 +642,17 @@ void df2_prog(const Df2Prog& p, int first, int last, void* stream) {
 
 // STRATA_SIDE & 32: the resident GDN layer program
 namespace { struct ProgWs { side::lp::Ctl* ctl = nullptr; uint32_t* err = nullptr; float *xn = nullptr, *xnd = nullptr, *lo = nullptr; int8_t* xnq = nullptr; side::Q81* yq = nullptr; } g_prog[64]; }
-bool rdna_prog_ready() { int d = 0; return side::on(32) && cudaGetDevice(&d) == cudaSuccess && d >= 0 && d < 64 && g_prog[d].ctl != nullptr; }
+bool rdna_prog_ready() { int d = 0; return legacy_q4_resident_geometry && side::on(32) && cudaGetDevice(&d) == cudaSuccess && d >= 0 && d < 64 && g_prog[d].ctl != nullptr; }
 static void prog2_init(int d);
 void rdna_prog_init() {
+    if (!legacy_q4_resident_geometry) {
+        static const bool warned = [] {
+            if (!side::on(32) && !side::on(128)) return true;
+            std::fprintf(stderr, "strata side: legacy STRATA_SIDE bits 32/128 are disabled on this geometry (built for q4_lite only)\n");
+            return true;
+        }();
+        (void) warned; return;
+    }
     int d = 0; if (!side::on(32) || cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64 || g_prog[d].ctl != nullptr) return;
     const size_t nctl = sizeof(side::lp::Ctl) * side::lp::P_COUNT * 64, sz[7] = {nctl, 64, 8 * 8192 * 4, 8 * 512 * 4, 8 * 256 * 4, 8 * 8192, 8 * 128 * 36}; size_t tot = 0; for (size_t s : sz) tot += (s + 255) & ~(size_t) 255;
     char* p = nullptr; if (cudaMalloc((void**) &p, tot) != cudaSuccess || cudaMemset(p, 0, tot) != cudaSuccess) return;
@@ -655,7 +675,7 @@ void rdna_prog_launch(const LayerProg& p, int T, void* stream) {
 
 // STRATA_SIDE & 128: whole layers as resident programs (single-card + UD-Q4_K_M + STRATA_RR=2)
 namespace { constexpr int kTabs = 40, kTabL = 64; struct Prog2Ws { side::lp2::Seg* seg = nullptr; bool segs = false; side::lp2::Args* tab = nullptr; side::lp2::Ctl* ctl = nullptr; uint32_t* err = nullptr; float *logits, *sg, *w, *acc, *hs; uint4* rec; side::Q81 *hq, *hqs; uint2* hl; float *scores, *part, *pm, *pl; uint32_t *sel, *inv; int* lgp; float *lg, *lgc; int8_t* w8 = nullptr; float* s8 = nullptr; _Float16* sh = nullptr; unsigned long long i8 = 0; unsigned long long* prof = nullptr; int used = 0; std::vector<side::lp2::Args> host[kTabs]; bool dirty[kTabs] = {}; } g_prog2[64]; }
-bool rdna_prog2_on() { return side::on(128) && rdna_prog_ready(); }
+bool rdna_prog2_on() { return legacy_q4_resident_geometry && side::on(128) && rdna_prog_ready(); }
 static uint32_t prog2_pfw() { static const uint32_t w = [] { const char* e = std::getenv("STRATA_PF_WAVES"); const int v = e ? std::atoi(e) : 1; return (uint32_t) (v < 1 ? 1 : v > side::lp2::PFW ? side::lp2::PFW : v); }(); return w; }
 static int prog2_look() { static const int mb = [] { const char* e = std::getenv("STRATA_PF"); return e ? std::atoi(e) : 0; }(); return mb; }
 static size_t prog2_rows8(int l) { return (size_t) l * 257 + (size_t) (l / 4) * 640; }
