@@ -4076,6 +4076,14 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // STRATA_FN_RESIDENT: the FN all-experts resident plan uses the FN six-format grouped kernels (STRATA_EXPERT_V2=2)
+    if (const char* fnv = std::getenv("STRATA_FN_RESIDENT"); fnv != nullptr && std::atoi(fnv) != 0) {
+#if defined(_WIN32)
+        _putenv_s("STRATA_EXPERT_V2", "2");
+#else
+        setenv("STRATA_EXPERT_V2", "2", 1);
+#endif
+    }
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(std::getenv("STRATA_PIPED_MTP"), std::getenv("STRATA_BATCH_SELF_COMMIT"))) {
@@ -10612,6 +10620,30 @@ int main(int argc, char** argv) {
         }
 #endif
         srcp = &arena_src;
+        if (const char* fnv = std::getenv("STRATA_FN_RESIDENT"); fnv != nullptr && std::atoi(fnv) != 0) {
+            // STRATA_FN_RESIDENT: the device aliases of the pinned expert arena (n_layers * n_expert pointers) for the
+            // FN all-experts resident plan; every entry must be a mapped device alias or the mode stays off.
+            const int64_t n_alias = g.n_layers * g.n_expert;
+            std::vector<unsigned long long> tab((size_t) n_alias, 0);
+            bool alias_ok = true;
+            for (int64_t l = 0; l < g.n_layers && alias_ok; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const uint8_t* a = srcp->device_alias(l, e);
+                    if (a == nullptr) { alias_ok = false; break; }
+                    tab[(size_t) (l * g.n_expert + e)] = (unsigned long long) (uintptr_t) a;
+                }
+            unsigned long long* alias_dev = nullptr;
+            if (!alias_ok)
+                std::fprintf(stderr, "strata fn resident: the pinned-RAM alias table is incomplete (device_alias null) - off\n");
+            else if (cudaMalloc((void**) &alias_dev, (size_t) n_alias * sizeof(unsigned long long)) != cudaSuccess ||
+                     cudaMemcpy(alias_dev, tab.data(), (size_t) n_alias * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaGetLastError();
+                std::fprintf(stderr, "strata fn resident: the pinned-RAM alias table upload failed - off\n");
+            } else {
+                strata::core::fn_resident_set_alias(alias_dev);
+                std::fprintf(stderr, "strata fn resident: pinned-RAM alias table ready (%lld experts)\n", (long long) n_alias);
+            }
+        }
     }
     }   // the arena / file pass loop (#4846)
     // The picture reader's room in the resident RAM mode (strata/core/reader_room.hpp): there the cache refuses the server's VRAM
@@ -30965,7 +30997,8 @@ int main(int argc, char** argv) {
                 if (!o.adapt_decay_given) o.adapt_decay = 0.92f;
             }
         }
-        if (o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        const bool fn_resident_mode = [] { const char* v = std::getenv("STRATA_FN_RESIDENT"); return v != nullptr && std::atoi(v) != 0; }();
+        if (!fn_resident_mode && o.adapt_every > 0 && o.adapt_swaps > 0) drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
@@ -32002,6 +32035,23 @@ int main(int argc, char** argv) {
                         ver.ms_commit / rounds,
                         (double) (drive.d.multi_misses - misses0) / (double) (rounds * g.n_layers),
                         (double) (drive.d.multi_entries - entries0) / (double) (rounds * g.n_layers));
+        if (ver.fn_resident_on()) {
+            uint32_t fs[4] = {0, 0, 0, 0};
+            ver.fn_resident_stats(fs);
+            const double lw = (double) rounds * (double) g.n_layers;
+            std::printf("%-24s %lld hit groups, %lld miss groups, %lld RT admissions; %.2f hits / %.2f misses / %.2f admitted per layer-window\n",
+                        "fn resident", (long long) fs[0], (long long) fs[1], (long long) fs[2],
+                        lw > 0 ? fs[0] / lw : 0.0, lw > 0 ? fs[1] / lw : 0.0, lw > 0 ? fs[2] / lw : 0.0);
+            if (d_res != nullptr) {
+                std::vector<int32_t> res_end((size_t) (g.n_layers * g.n_expert));
+                if (cudaMemcpy(res_end.data(), d_res, res_end.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    int64_t nr = 0;
+                    for (int32_t v : res_end) nr += v >= 0;
+                    std::printf("%-24s %lld of %lld slots resident at the end (device table)\n", "fn slots",
+                                (long long) nr, (long long) res_end.size());
+                }
+            }
+        }
         if (rounds > 0)
             std::printf("%-24s gate/up %.3f  quantize %.3f  down %.3f ms/round; %.1f GB/s over the rows phases; "
                         "CPU pool call %.3f ms/round", "pool multi", pool.ms_multi_gu / rounds,

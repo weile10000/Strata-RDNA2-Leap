@@ -181,6 +181,10 @@ public:
     static bool nan_guard_on();
     /// The most tokens one window holds (`init`'s `max_t`; 0 before it).
     int max_t() const { return max_t_; }
+    /// STRATA_FN_RESIDENT: the FN all-experts resident plan is active (and its device counters: hit groups,
+    /// miss groups, admitted misses, unused).  fn_resident_stats copies them (synchronous; after the decode).
+    bool fn_resident_on() const { return fn_resident_; }
+    void fn_resident_stats(uint32_t out[4]) const;
     /// The sampling the verify window's head applies (temperature / top_p / top_k / seed).  Set per
     /// request; greedy by default.  The sampling itself runs OUTSIDE the captured graph - its
     /// parameters would otherwise be baked forever - so this can change between requests freely.
@@ -717,6 +721,15 @@ private:
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
+    // STRATA_FN_RESIDENT: FN (Flash-Next) all-experts resident plan (VRAM slots + pinned-RAM device aliases, RT LRU)
+    bool fn_resident_ = false;
+    const unsigned long long* fn_alias_ = nullptr;   ///< device [n_layers*n_expert] pinned-RAM device aliases
+    uint32_t* fn_stamp_ = nullptr;                   ///< device [n_layers*n_expert] last tick of use (window-granular LRU)
+    uint32_t* fn_clock_ = nullptr;                   ///< device: the next tick
+    unsigned long long* fn_copy_src_ = nullptr;      ///< device: the read-through copies' host aliases
+    unsigned long long* fn_copy_dst_ = nullptr;      ///< ... and their slot pointers
+    int32_t* fn_copy_n_ = nullptr;                   ///< device: how many copies this layer
+    uint32_t* fn_stats_ = nullptr;                   ///< device: hit groups / miss groups / admitted misses
     bool head_bitplane_used_[strata::kernels::kVerifyLongT + 1] = {};   ///< per-T: captured graph ran vhead_bitplane_argmax into m_out_ (head_logits_ lazy)
     int last_rec_bitplane_ = -1;                                        ///< transient capture result from record_window(): -1 no head, 0 full, 1 bitplane
     mutable bool bitplane_logits_materialized_ = false;                 ///< current window's head_logits_ already materialized from head_mixed_
@@ -993,5 +1006,8 @@ private:
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
+
+/// STRATA_FN_RESIDENT: the device table of the pinned expert arena's device aliases (n_layers * n_expert pointers).
+void fn_resident_set_alias(const unsigned long long* table);
 
 }  // namespace strata::core

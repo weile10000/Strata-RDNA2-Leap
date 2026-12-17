@@ -220,6 +220,18 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
+/// STRATA_FN_RESIDENT: Flash-Next all-experts resident plan.  Same plan block layout as `resident_plan` (counts |
+/// start | dst | tok | ptr | ptr2 | start2): every distinct routed expert in first-occurrence routing order; the
+/// group's pointer is its VRAM slot when res_layer[e] >= 0, else the pinned-RAM device alias alias_layer[e].
+/// With `stamp` (device [n_layers*n_expert]) the misses are read-through: a missed expert takes the slot of the
+/// layer's least-recently-used resident expert not routed in this window (window-granular LRU), the blob is
+/// copied into that slot (copy_src/copy_dst for fetch_blobs) and the slot pointer goes in the plan.  *clock is
+/// the per-call tick.  stats[0..2] += hit groups / miss groups / admitted misses.  One block; n_entries <= 256.
+void fn_resident_plan(const int32_t* ids, int n_entries, int k, int32_t* res_layer,
+                      const unsigned long long* alias_layer, int n_expert, const uint8_t* cache_base,
+                      const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
+                      uint32_t* stamp_layer, uint32_t* clock, unsigned long long* copy_src,
+                      unsigned long long* copy_dst, int32_t* copy_n, uint32_t* stats, void* stream);
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
 /// weights so their sum equals the row's original router weight sum.

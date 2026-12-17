@@ -169,6 +169,8 @@ bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev,
 #endif
 
 namespace strata::core {
+static const unsigned long long* g_fn_alias_table = nullptr;   // STRATA_FN_RESIDENT: device [n_layers*n_expert] aliases
+void fn_resident_set_alias(const unsigned long long* table) { g_fn_alias_table = table; }
 namespace {
 
 constexpr float EPS = 1e-6f;
@@ -1761,7 +1763,47 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qcnt_ = nullptr;
         }
     }
-    if (all_resident_ || device_plan_ || device_hits_) {
+    // ---- STRATA_FN_RESIDENT: FN (Flash-Next) all-experts resident plan: VRAM slots + pinned-RAM device aliases, RT LRU
+    fn_resident_ = false;
+    if (const char* fv = std::getenv("STRATA_FN_RESIDENT"); fv != nullptr && std::atoi(fv) != 0) {
+        const char* why = nullptr;
+        const auto& lay_fn = strata::kernels::cpu::expert_layout();
+        if (!lay_fn.native) why = "needs a native (IQ) expert layout";
+        else if (g.n_layers != 48 || g.n_expert != 512 || ss.k != 10 || g.n_embd != 2560 || g.n_ff != 640)
+            why = "needs the Flash-Next shape (48 layers, 512 experts, top-10, 2560 hidden, FF 640)";
+        else if (g_fn_alias_table == nullptr) why = "no pinned-RAM alias table";
+        else if (hits.d_res == nullptr || hits.cache_base == nullptr) why = "needs the device residency table and the expert cache";
+        else if (lb_ != 0 || le_ != g.n_layers) why = "needs a single-stage verifier";
+        for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
+            const auto& f = lay_fn.fmt[(size_t) l];
+            const bool gu_ok = f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22 || f.gu_type == 23;
+            const bool d_ok = f.d_type == 20 || f.d_type == 42;
+            if (!gu_ok || !d_ok || f.had_gu || f.had_d) why = "needs the FN six expert formats (gate/up 18/21/22/23, down 20/42), no Hadamard";
+        }
+        if (why == nullptr) {
+            const size_t ne = (size_t) (g.n_layers * g.n_expert);
+            if (cudaMalloc((void**) &fn_stamp_, ne * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMemset(fn_stamp_, 0, ne * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_clock_, sizeof(uint32_t)) != cudaSuccess ||
+                cudaMemset(fn_clock_, 0, sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_copy_src_, 256 * sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_copy_dst_, 256 * sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_copy_n_, sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_stats_, 4 * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMemset(fn_stats_, 0, 4 * sizeof(uint32_t)) != cudaSuccess) {
+                cudaGetLastError();
+                why = "device buffers could not be allocated";
+            } else {
+                fn_resident_ = true;
+                fn_alias_ = g_fn_alias_table;
+            }
+        }
+        if (fn_resident_)
+            std::fprintf(stderr, "strata fn resident: FN all-experts resident plan active (VRAM slots + pinned-RAM aliases, RT LRU)\n");
+        else
+            std::fprintf(stderr, "strata fn resident: off (%s)\n", why != nullptr ? why : "?");
+    }
+    if (all_resident_ || device_plan_ || device_hits_ || fn_resident_) {
         bool ok2 = true;
         if (device_plan_)
             ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
@@ -1899,6 +1941,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
     const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
+    // STRATA_FN_RESIDENT: the all-experts pinned-RAM resident plan (G == 1 windows only; the standard path otherwise)
+    const bool fn_ok = fn_resident_ && G == 1 && !batch_rec_ && !tree_rec_ && next_ == nullptr &&
+                       lb_ == 0 && le_ == g.n_layers && (int64_t) T * K <= 256;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !STRATA_QFUSE_BLOCKS_SELF_COMMIT() && one_token_self_commit();   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("STRATA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
@@ -2209,7 +2254,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (l == 1 && ple_on) {
 #endif
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                if (ar_on() || fn_ok) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
@@ -4064,7 +4109,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
                               strata::core::tail_skip_rank(), cs);
         }
-        if (ar_on()) {
+        if (fn_ok) {
+            // STRATA_FN_RESIDENT: no host plan, no doorbell: post()'s fn_resident_plan builds the all-experts plan
+        } else if (ar_on()) {
 #ifdef STRATA_Q4_OPT
             if (!plan_fused)
 #endif
@@ -4304,7 +4351,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         };
         bool hits_in_combine = false;
-        if (ar_on()) {
+        if (fn_ok) {
+            // STRATA_FN_RESIDENT: the whole expert phase on the GPU: the device plan points at the VRAM slots and the
+            // pinned-RAM aliases, RT takes the LRU slot of the layer for a missed expert (fetch_blobs copies it in)
+            strata::dispatch::note("experts layer: FN resident plan (VRAM slots + pinned-RAM aliases, RT read-through)");
+            stamp(l, 19, grp);
+            strata::kernels::fn_resident_plan(ids_ + tb * K, (int) (n * K), (int) K,
+                                              const_cast<int32_t*>(hits_.d_res + l * g.n_expert),
+                                              fn_alias_ + (size_t) l * (size_t) g.n_expert, (int) g.n_expert,
+                                              hits_.cache_base, slot_off_d_, (long long) hits_.blob, pl,
+                                              (long long) max_t_ * K, fn_stamp_ + (size_t) l * (size_t) g.n_expert,
+                                              fn_clock_, fn_copy_src_, fn_copy_dst_, fn_copy_n_, fn_stats_, cs);
+            strata::kernels::fetch_blobs(fn_copy_src_, fn_copy_n_, staging_, (int64_t) lay.blob_bytes(l),
+                                         (int) (max_t_ * K), cs, fn_copy_dst_);
+            grouped(p_ptr, p_start, p_counts, 0, parts_out, false);
+            stamp(l, 20, grp);
+        } else if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
@@ -5825,7 +5887,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #else
     const int64_t steps = (le_ - lb_) * G;
 #endif
-    if (ar_on() && !test_stall) {
+    const bool fn_hostless = fn_resident_ && !batch_rec_ && !tree_rec_ && G == 1 && lb_ == 0 && le_ == g.n_layers &&
+                             next_ == nullptr && (int64_t) T * (int64_t) ss.k <= 256;
+    if ((ar_on() || fn_hostless) && !test_stall) {
         if (flag_raised) {
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
@@ -8699,6 +8763,12 @@ void Verifier::absorb_stats(Verifier& o) {
         for (int i = 0; i < kProfPer; ++i) { prof_sum_[k][i] += o.prof_sum_[k][i]; o.prof_sum_[k][i] = 0; }
     prof_windows_ += o.prof_windows_;
     o.prof_windows_ = 0;
+}
+
+void Verifier::fn_resident_stats(uint32_t out[4]) const {
+    for (int i = 0; i < 4; ++i) out[i] = 0;
+    if (!fn_resident_ || fn_stats_ == nullptr) return;
+    cudaMemcpy(out, fn_stats_, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost);
 }
 
 }  // namespace strata::core
