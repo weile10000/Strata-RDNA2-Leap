@@ -5544,6 +5544,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+    // STRATA_ADAPT_FETCH_LEASE: age this layer's read-through leases once per verify window, before any swap
+    // can replace an expert.  Admission later in this call sets the new lease to the full configured lifetime.
+    if (!d.fetch_lease.empty()) {
+        const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
+        for (int64_t e = 0; e < d.n_expert; ++e) {
+            uint8_t& t = d.fetch_lease[lb + (size_t) e];
+            if (t != 0) --t;
+        }
+    }
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
@@ -5726,7 +5735,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             int nv = 0;
             for (int32_t e = 0; e < (int32_t) d.n_expert && nc > 0; ++e) {
                 if (d.res_mut[lb + (size_t) e] < 0 || d.fetch_mark[(size_t) e] != 0 ||
-                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0)) continue;
+                    (d.fetch_pin != nullptr && d.fetch_pin[lb + (size_t) e] != 0) ||
+                    (!d.fetch_lease.empty() && d.fetch_lease[lb + (size_t) e] != 0)) continue;
                 if (nv < nc) vic[nv++] = e;
                 else if (use[e] < use[vic[nv - 1]]) vic[nv - 1] = e;
                 else continue;
@@ -5741,6 +5751,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                                                                                    : (size_t) slot * (size_t) d.cache_blob));
                 d.res_mut[lb + (size_t) v] = -1;   // kNotResident
                 d.res_mut[lb + (size_t) e] = slot;
+                if (!d.fetch_lease.empty()) {
+                    d.fetch_lease[lb + (size_t) v] = 0;
+                    d.fetch_lease[lb + (size_t) e] = (uint8_t) std::min(255, d.fetch_lease_rounds + 1);   // + the window that admitted it
+                }
                 ++d.fetch_admitted;
                 d.res_dirty = true;
                 d.res_dirty_idx.push_back((int32_t) (lb + (size_t) v));

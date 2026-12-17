@@ -690,6 +690,11 @@ struct ExpertDispatch {
     int32_t* res_mut = nullptr;
     std::vector<uint8_t> in_flight;
     std::vector<uint8_t> fetch_mark;   ///< per expert of the layer: routed in the window
+    /// STRATA_ADAPT_FETCH_LEASE (experimental): an expert admitted by the fetch path keeps its slot for this many
+    /// subsequent verify windows.  The dispatch ages the lease once per (layer, window); the adaptive tier and
+    /// later fetch admissions skip a victim whose lease is still live.  0 / empty = the original policy.
+    int fetch_lease_rounds = 0;
+    std::vector<uint8_t> fetch_lease;
     const uint8_t* fetch_pin = nullptr;   ///< non-null: pinned Zipf-head (layer, expert) slots protected from eviction
     /// STRATA_ADAPT_FETCH: whether the pool can admit into `layer` now (a window still needs a PCIe share there)
     bool fetch_can(int64_t layer) const;

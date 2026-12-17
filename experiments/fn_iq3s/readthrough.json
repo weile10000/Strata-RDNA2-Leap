@@ -28,7 +28,9 @@
     "--prefill",
     "auto:16384",
     "--adapt-every",
-    "1"
+    "1",
+    "--pcie-frac",
+    "0.40"
   ],
   "cwd": "E:\\Strata-leap-round3",
   "tokenizer": "E:\\Strata-data\\packs\\sc117_iq3_s\\tokenizer",

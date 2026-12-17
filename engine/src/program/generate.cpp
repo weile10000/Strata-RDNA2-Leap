@@ -15277,10 +15277,15 @@ int main(int argc, char** argv) {
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MIN")) drive.d.fetch_min = (float) std::atof(v);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
+                if (const char* v = std::getenv("STRATA_ADAPT_FETCH_LEASE")) drive.d.fetch_lease_rounds = std::clamp(std::atoi(v), 0, 255);
+                if (drive.d.fetch_lease_rounds > 0) drive.d.fetch_lease.assign(host_res.size(), 0);
                 std::fprintf(stderr, "strata serve: STRATA_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s",
                              drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
                              drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
+                if (drive.d.fetch_lease_rounds > 0)
+                    std::fprintf(stderr, "; fetch-admission lease=%d windows", drive.d.fetch_lease_rounds);
+                std::fputc(10, stderr);
             }
         }
         // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
@@ -15709,7 +15714,8 @@ int main(int argc, char** argv) {
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                    else if ((pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) &&
+                             (drive.d.fetch_lease.empty() || drive.d.fetch_lease[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0)) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -25079,11 +25085,16 @@ int main(int argc, char** argv) {
                 drive.d.fetch_avail.assign((size_t) g.n_layers, 0);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MIN")) drive.d.fetch_min = (float) std::atof(v);
                 if (const char* v = std::getenv("STRATA_ADAPT_FETCH_MARGIN")) drive.d.fetch_margin = (float) std::atof(v);
+                if (const char* v = std::getenv("STRATA_ADAPT_FETCH_LEASE")) drive.d.fetch_lease_rounds = std::clamp(std::atoi(v), 0, 255);
+                if (drive.d.fetch_lease_rounds > 0) drive.d.fetch_lease.assign(host_res.size(), 0);
                 drive.d.fetch_log_on = std::getenv("STRATA_ADAPT_FETCH_VERIFY") != nullptr;
                 std::fprintf(stderr, "strata generate: STRATA_ADAPT_FETCH=%d: the PCIe share takes each layer's most-routed "
-                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s\n",
+                                     "misses and admits those routed >= %.2f and %.2f more than a resident one%s",
                              drive.d.fetch_admit, drive.d.fetch_min, drive.d.fetch_margin,
                              drive.d.fetch_admit == 2 ? "; the tier's own copies are off" : "");
+                if (drive.d.fetch_lease_rounds > 0)
+                    std::fprintf(stderr, "; fetch-admission lease=%d windows", drive.d.fetch_lease_rounds);
+                std::fputc(10, stderr);
             }
         }
         // before every window: the device's table follows the host's (the tier's evictions while its copies are in
@@ -25213,7 +25224,7 @@ int main(int argc, char** argv) {
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                     if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
+                    else if (drive.d.fetch_lease.empty() || drive.d.fetch_lease[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
