@@ -1688,6 +1688,15 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
 }
+// STRATA_FN_RESIDENT overlap: the same copy with an explicit grid (a small grid leaves the SMs to the compute kernel).
+void fetch_blobs_g(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                   const unsigned long long* dst2, int grid) {
+    if (cap <= 0) return;
+    if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+    if (grid <= 0) grid = 48 * 8;
+    fetch_blobs_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    check("fetch_blobs_g");
+}
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
     fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr);
 }
@@ -4275,10 +4284,14 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
 // runs inside the window graph and the host loop is skipped.  The plan is the pool's own block layout; a missed
 // expert is read-through: it takes the slot of the layer's least-recently-used resident expert not routed in this
 // window (window-granular LRU, stamp = last tick), and the blob is copied host alias -> slot before the grouped call.
+// The plan is written as two blocks: pl = the resident hit groups, pl2 = the read-through groups, so a copy of the
+// missed blobs can run while the hit groups are computed.  The victim scan of a miss is spread over all 256 threads
+// (it was one serial thread-0 loop over the layer's 512 experts: ~12.7 ms a window in §0.18).
 __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
     const int32_t* __restrict__ ids, int n, int k, int32_t* __restrict__ res,
     const unsigned long long* __restrict__ alias, int n_expert, const uint8_t* cache_base,
-    const unsigned long long* slot_off, long long blob, int32_t* __restrict__ pl, long long capx,
+    const unsigned long long* slot_off, long long blob, int32_t* __restrict__ pl,
+    int32_t* __restrict__ pl2, long long capx,
     uint32_t* __restrict__ stamp, uint32_t* __restrict__ clock,
     unsigned long long* __restrict__ copy_src, unsigned long long* __restrict__ copy_dst,
     int32_t* __restrict__ copy_n, uint32_t* __restrict__ stats) {
@@ -4287,6 +4300,13 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
     __shared__ int32_t s_excl[NT];
     __shared__ int32_t s_wsum[NW];
     __shared__ int32_t s_first[NT];
+    __shared__ int32_t s_dst[NT], s_tok[NT];
+    __shared__ int32_t s_ost[NT + 1];
+    __shared__ int32_t s_hit[NT], s_miss[NT];
+    __shared__ unsigned long long s_ptr[NT];
+    __shared__ uint32_t s_best[NW];
+    __shared__ int32_t s_bidx[NW];
+    __shared__ int32_t s_nhit, s_nmiss;
     __shared__ int s_groups;
     const int tid = threadIdx.x;
     int32_t eid = -1;
@@ -4334,16 +4354,14 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
         s_first[grp_idx] = tid;
         start[grp_idx] = ent_start;
         const int32_t sl = res[eid];
-        unsigned long long p;
         if (sl >= 0) {
-            p = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[sl] : (size_t) sl * (size_t) blob));
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[sl] : (size_t) sl * (size_t) blob));
             stamp[eid] = tick;
             atomicAdd(stats + 0, 1u);
         } else {
-            p = alias[eid];
+            ptr[grp_idx] = alias[eid];
             atomicAdd(stats + 1, 1u);
         }
-        ptr[grp_idx] = p;
     }
     if (tid < n) {
         int fj_tot = s_excl[first_j];
@@ -4352,6 +4370,8 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
         const int out_idx = (fj_tot >> 16) + rank_in_group;
         dst[out_idx] = tid;
         tok[out_idx] = tid / k;
+        s_dst[out_idx] = tid;
+        s_tok[out_idx] = tid / k;
     }
     if (tid == 0) {
         int groups = 0, entries = 0;
@@ -4363,29 +4383,91 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
         counts[0] = groups; counts[1] = entries; counts[2] = 0;
     }
     __syncthreads();
+
+    // The hit and the miss groups become two compacted plan blocks (pl, pl2) so the copy of the missed blobs can run
+    // while the hit groups are computed.  The old group order is kept in shared memory while the blocks are written.
+    for (int i = tid; i <= s_groups; i += NT) s_ost[i] = start[i];
+    for (int i = tid; i < s_groups; i += NT) s_ptr[i] = ptr[i];
     if (tid == 0) {
-        int nc = 0;
-        const int groups = s_groups;
-        for (int g = 0; g < groups; ++g) {
+        int nh = 0, nm = 0;
+        for (int g = 0; g < s_groups; ++g) {
             const int e = s_ids[s_first[g]];
-            if (e < 0 || e >= n_expert || res[e] >= 0) continue;
-            int vs = -1;
-            uint32_t vmin = 0xffffffffu;
-            for (int e2 = 0; e2 < n_expert; ++e2) {
-                if (res[e2] >= 0 && stamp[e2] < tick && stamp[e2] < vmin) { vmin = stamp[e2]; vs = e2; }
-            }
-            if (vs < 0) continue;   // every resident slot of the layer is routed in this window: read it in place
-            const int sl = res[vs];
-            res[vs] = -1;
-            res[e] = sl;
-            stamp[e] = tick;
-            const unsigned long long sp =
-                (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[sl] : (size_t) sl * (size_t) blob));
-            ptr[g] = sp;
-            copy_src[nc] = alias[e];
-            copy_dst[nc] = sp;
-            ++nc;
+            if (e >= 0 && e < n_expert && res[e] >= 0) s_hit[nh++] = g;
+            else s_miss[nm++] = g;
         }
+        s_nhit = nh;
+        s_nmiss = nm;
+    }
+    __syncthreads();
+
+    // Read-through: every missed group takes the slot of the layer's least-recently-used resident expert that the
+    // window does not route.  One miss at a time (each pick changes the table), the 512-entry scan spread over all
+    // 256 threads - it was the plan's one serial loop (about 10 ms a window).
+    int nc = 0;
+    for (int i = 0; i < s_nmiss; ++i) {
+        const int g = s_miss[i];
+        const int e = s_ids[s_first[g]];
+        uint32_t best = 0xffffffffu;
+        int bi = -1;
+        for (int e2 = tid; e2 < n_expert; e2 += NT) {
+            if (res[e2] >= 0 && stamp[e2] < tick) {
+                const uint32_t st = stamp[e2];
+                if (st < best) { best = st; bi = e2; }
+            }
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const uint32_t ob = __shfl_xor_sync(0xffffffffu, best, d);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, d);
+            if (ob < best) { best = ob; bi = oi; }
+        }
+        if (lane == 0) { s_best[warp] = best; s_bidx[warp] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t bb = 0xffffffffu;
+            int bx = -1;
+            for (int w = 0; w < NW; ++w) if (s_best[w] < bb) { bb = s_best[w]; bx = s_bidx[w]; }
+            if (bx >= 0) {
+                const int sl = res[bx];
+                res[bx] = -1;
+                res[e] = sl;
+                stamp[e] = tick;
+                const unsigned long long sp =
+                    (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[sl] : (size_t) sl * (size_t) blob));
+                s_ptr[g] = sp;
+                copy_src[nc] = alias[e];
+                copy_dst[nc] = sp;
+                ++nc;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        int32_t* c2 = pl2;
+        int32_t* st2 = pl2 + 4;
+        int32_t* ds2 = st2 + capx + 1;
+        int32_t* tk2 = ds2 + capx;
+        const long long po2 = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* pt2 = (unsigned long long*) (pl2 + po2);
+        int he = 0, me = 0;
+        for (int j = 0; j < s_nhit; ++j) {
+            const int g = s_hit[j];
+            start[j] = he;
+            for (int q = s_ost[g]; q < s_ost[g + 1]; ++q) { dst[he] = s_dst[q]; tok[he] = s_tok[q]; ++he; }
+            ptr[j] = s_ptr[g];
+        }
+        start[s_nhit] = he;
+        for (int j = 0; j < s_nmiss; ++j) {
+            const int g = s_miss[j];
+            st2[j] = me;
+            for (int q = s_ost[g]; q < s_ost[g + 1]; ++q) { ds2[me] = s_dst[q]; tk2[me] = s_tok[q]; ++me; }
+            pt2[j] = s_ptr[g];
+        }
+        st2[s_nmiss] = me;
+        counts[0] = s_nhit; counts[1] = he; counts[2] = 0;
+        c2[0] = s_nmiss; c2[1] = me; c2[2] = 0;
+        start2[0] = he;
         *copy_n = nc;
         atomicAdd(stats + 2, (uint32_t) nc);
         *clock = tick + 1;
@@ -4394,15 +4476,15 @@ __global__ void __launch_bounds__(256) fn_resident_plan_kernel(
 
 void fn_resident_plan(const int32_t* ids, int n_entries, int k, int32_t* res_layer,
                       const unsigned long long* alias_layer, int n_expert, const uint8_t* cache_base,
-                      const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
-                      uint32_t* stamp_layer, uint32_t* clock, unsigned long long* copy_src,
+                      const unsigned long long* slot_off, long long blob, int32_t* plan, int32_t* plan2,
+                      long long capx, uint32_t* stamp_layer, uint32_t* clock, unsigned long long* copy_src,
                       unsigned long long* copy_dst, int32_t* copy_n, uint32_t* stats, void* stream) {
     if (n_entries <= 0 || n_entries > 256) {
         std::fprintf(stderr, "fn_resident_plan: %d entries (at most 256)\n", n_entries);
         std::exit(1);
     }
     fn_resident_plan_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, alias_layer, n_expert,
-        cache_base, slot_off, blob, plan, capx, stamp_layer, clock, copy_src, copy_dst, copy_n, stats);
+        cache_base, slot_off, blob, plan, plan2, capx, stamp_layer, clock, copy_src, copy_dst, copy_n, stats);
     check("fn_resident_plan");
 }
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)

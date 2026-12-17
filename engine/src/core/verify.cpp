@@ -940,6 +940,9 @@ Verifier::~Verifier() {
     if (prof_pin_) cudaFreeHost(prof_pin_);
     if (ev_fork_) cudaEventDestroy(ev_fork_);
     if (ev_join_) cudaEventDestroy(ev_join_);
+    if (fn_ev_plan_) cudaEventDestroy(fn_ev_plan_);
+    if (fn_ev_copy_) cudaEventDestroy(fn_ev_copy_);
+    if (fn_plan2_) cudaFree(fn_plan2_);
     for (cudaStream_t s : df_side_)
         if (s) cudaStreamDestroy(s);
     if (df_fork_) cudaEventDestroy(df_fork_);
@@ -1790,7 +1793,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 cudaMalloc((void**) &fn_copy_dst_, 256 * sizeof(unsigned long long)) != cudaSuccess ||
                 cudaMalloc((void**) &fn_copy_n_, sizeof(int32_t)) != cudaSuccess ||
                 cudaMalloc((void**) &fn_stats_, 4 * sizeof(uint32_t)) != cudaSuccess ||
-                cudaMemset(fn_stats_, 0, 4 * sizeof(uint32_t)) != cudaSuccess) {
+                cudaMemset(fn_stats_, 0, 4 * sizeof(uint32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_plan2_, (size_t) plan_i32_ * sizeof(int32_t)) != cudaSuccess ||
+                cudaEventCreateWithFlags(&fn_ev_plan_, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&fn_ev_copy_, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
                 why = "device buffers could not be allocated";
             } else {
@@ -4307,13 +4313,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         // `vram`: the groups point into this GPU's expert slots - a layer STRATA_EXPERT_NIBBLE converted holds its
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
-        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
-                           bool vram) {
+        auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gdst,
+                           const int32_t* gtok, int64_t gy, float* dst_buf, bool vram) {
             if (lay.native) {
 #if defined(STRATA_HAVE_Q4S)
                 const auto& f = lay.fmt[(size_t) l];
                 if (f.gu_type == strata::core::kNativeTypeQ4s && f.d_type == strata::core::kNativeTypeQ4s) {
-                    strata::kernels::q4s_expert_grouped(gp, gs, gn, p_dst, p_tok, cap, cap,
+                    strata::kernels::q4s_expert_grouped(gp, gs, gn, gdst, gtok, cap, cap,
                                                         nat_xr_ + (size_t) tb * N, hit_scratch_, dst_buf,
                                                         (int) f.n_embd, (int) f.n_ff, cs, gy);
                 } else {
@@ -4327,7 +4333,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                     if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
-                    native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                    native_expert_grouped(L, gp, gs, gn, gdst, gtok, cap, cap,
                                           nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
                 }
 #else
@@ -4342,11 +4348,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
-                native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                native_expert_grouped(L, gp, gs, gn, gdst, gtok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
 #endif
             } else {
-                moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
+                moe_grouped_s2_window(gp, gs, gn, gdst, gtok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
             }
         };
@@ -4359,13 +4365,38 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             strata::kernels::fn_resident_plan(ids_ + tb * K, (int) (n * K), (int) K,
                                               const_cast<int32_t*>(hits_.d_res + l * g.n_expert),
                                               fn_alias_ + (size_t) l * (size_t) g.n_expert, (int) g.n_expert,
-                                              hits_.cache_base, slot_off_d_, (long long) hits_.blob, pl,
+                                              hits_.cache_base, slot_off_d_, (long long) hits_.blob, pl, fn_plan2_,
                                               (long long) max_t_ * K, fn_stamp_ + (size_t) l * (size_t) g.n_expert,
                                               fn_clock_, fn_copy_src_, fn_copy_dst_, fn_copy_n_, fn_stats_, cs);
-            strata::kernels::fetch_blobs(fn_copy_src_, fn_copy_n_, staging_, (int64_t) lay.blob_bytes(l),
-                                         (int) (max_t_ * K), cs, fn_copy_dst_);
-            grouped(p_ptr, p_start, p_counts, 0, parts_out, false);
             stamp(l, 20, grp);
+            // The plan has two blocks: pl = the resident hit groups, fn_plan2_ = the read-through groups.  The copy of
+            // the missed blobs runs on the copy stream, so it overlaps the hit groups' compute.
+            const int32_t* p2_counts = fn_plan2_;
+            const int32_t* p2_start = fn_plan2_ + 4;
+            const int32_t* p2_dst = p2_start + capx + 1;
+            const int32_t* p2_tok = p2_dst + capx;
+            const int64_t p2_ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+            const unsigned long long* p2_ptr = (const unsigned long long*) (fn_plan2_ + p2_ptr_off);
+            static const bool fn_overlap = [] { const char* v = std::getenv("STRATA_FN_OVERLAP"); return v != nullptr && std::atoi(v) != 0; }();   // opt-in: measured slower, see docs §0.19
+            static const int fn_copy_grid = [] { const char* v = std::getenv("STRATA_FN_COPY_GRID"); return v != nullptr ? std::atoi(v) : 384; }();
+            if (fn_overlap && fn_ev_plan_ != nullptr && fn_ev_copy_ != nullptr && copy_ != nullptr) {
+                cudaEventRecord(fn_ev_plan_, cs);
+                cudaStreamWaitEvent(copy_, fn_ev_plan_, 0);
+                strata::kernels::fetch_blobs_g(fn_copy_src_, fn_copy_n_, staging_, (int64_t) lay.blob_bytes(l),
+                                               (int) (max_t_ * K), copy_, fn_copy_dst_, fn_copy_grid);
+                cudaEventRecord(fn_ev_copy_, copy_);
+                grouped(p_ptr, p_start, p_counts, p_dst, p_tok, 0, parts_out, false);
+                stamp(l, 21, grp);
+                cudaStreamWaitEvent(cs, fn_ev_copy_, 0);
+                stamp(l, 22, grp);
+                grouped(p2_ptr, p2_start, p2_counts, p2_dst, p2_tok, 0, parts_out, false);
+            } else {
+                strata::kernels::fetch_blobs(fn_copy_src_, fn_copy_n_, staging_, (int64_t) lay.blob_bytes(l),
+                                             (int) (max_t_ * K), cs, fn_copy_dst_);
+                grouped(p_ptr, p_start, p_counts, p_dst, p_tok, 0, parts_out, false);
+                grouped(p2_ptr, p2_start, p2_counts, p2_dst, p2_tok, 0, parts_out, false);
+            }
+            stamp(l, 24, grp);
         } else if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
@@ -4398,13 +4429,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!ac_ran) { err = "verify: moe_ac_done refused"; return false; }
                 }
 #endif
-                if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
+                if (!ac_ran) grouped(p_ptr, p_start, p_counts, p_dst, p_tok, 0, parts_out, true);
             }
             stamp(l, 20, grp);
         } else if (dev_hits) {
             strata::dispatch::note("experts layer: partial residency, device_hits_plan (--pcie-frac 0: no flagA/flagB spins, no PCIe staging)");
             stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+            grouped(p_ptr, p_start, p_counts, p_dst, p_tok, 0, hit_out, true);
             stamp(l, 20, grp);
             if (!l2pf.empty() && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -4451,7 +4482,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
             stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+            grouped(p_ptr, p_start, p_counts, p_dst, p_tok, 0, hit_out, true);
             stamp(l, 20, grp);
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
@@ -4471,7 +4502,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            grouped(p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, kPcieGroupRows, hit_out, false);
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {

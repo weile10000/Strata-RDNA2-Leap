@@ -229,8 +229,8 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
 /// the per-call tick.  stats[0..2] += hit groups / miss groups / admitted misses.  One block; n_entries <= 256.
 void fn_resident_plan(const int32_t* ids, int n_entries, int k, int32_t* res_layer,
                       const unsigned long long* alias_layer, int n_expert, const uint8_t* cache_base,
-                      const unsigned long long* slot_off, long long blob, int32_t* plan, long long capx,
-                      uint32_t* stamp_layer, uint32_t* clock, unsigned long long* copy_src,
+                      const unsigned long long* slot_off, long long blob, int32_t* plan, int32_t* plan2,
+                      long long capx, uint32_t* stamp_layer, uint32_t* clock, unsigned long long* copy_src,
                       unsigned long long* copy_dst, int32_t* copy_n, uint32_t* stats, void* stream);
 /// Opt-in `STRATA_ROUTE_TAIL_RENORM=1` (CUDA / HIP): zeroes routing weights of missed experts (`res_layer[e] < 0`)
 /// routed exclusively at rank >= `tail_rank` across the `n_tok` rows of the window, and rescales each row's remaining
@@ -269,6 +269,9 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 /// (STRATA_ADAPT_FETCH: a VRAM cache slot).  A separate overload, so the SYCL copy keeps the one above.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
                  const unsigned long long* dst2);
+/// The same with an explicit grid (STRATA_FN_RESIDENT's copy/compute overlap).
+void fetch_blobs_g(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                   const unsigned long long* dst2, int grid);
 /// table[pairs[2k]] = pairs[2k + 1] for k < n, `pairs` in mapped host memory: a residency table's changed entries,
 /// stream-ordered before the window that reads it, without the copy engine (where the tier's swaps may queue).
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream);
