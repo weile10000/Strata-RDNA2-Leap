@@ -4601,6 +4601,170 @@ __global__ void s26_swiglu_q8_1_kernel(const float* __restrict__ gate, const flo
     y[ib].qs[iqs] = q;
     if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);   // #606: clamped scale/sum (the S26 path bypassed the finite helper)
 }
+// ---------------------------------------------------------------- FN IQ3_S expert kernels (STRATA_EXPERT_V2=1)
+// S26's multi-column schedule generalized to every routed format of the Flash-Next IQ3_S pack:
+// gate/up 18 (IQ3_XXS), 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS); down 20 (IQ4_NL), 42 (Q2_0).
+// The values are Split<TY>::load/apply: a weight chunk is decoded once and applied to all entries of
+// the expert chunk, so this is bitwise equal to the per-entry grouped kernels while reading each blob once.
+template<int GU, bool LX = true, int RPW = 4>
+__global__ void __launch_bounds__(256) fn_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                    const int32_t* __restrict__ grp_start,
+                                                    const int32_t* __restrict__ n_groups,
+                                                    const int32_t* __restrict__ ent_tok,
+                                                    const block_q8_1* __restrict__ xq,
+                                                    NativeExpertLayout L,
+                                                    float* __restrict__ gate, float* __restrict__ up) {
+    using F = Fmt<GU>; using S = Split<GU>;
+    constexpr int QK = F::qk, IPB = F::ipb, STEP = F::step, XB = QK / 32;
+    __shared__ block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = blockIdx.x * GU_ROWS * RPW + warp;
+    const bool live = row0 + GU_ROWS * (RPW - 1) < 2 * L.n_ff;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* wr[RPW];
+    int rr[RPW];
+    bool upq[RPW];
+#pragma unroll
+    for (int q = 0; q < RPW; ++q) {
+        const int row = row0 + q * GU_ROWS;
+        upq[q] = row >= L.n_ff;
+        rr[q] = upq[q] ? row - (int) L.n_ff : row;
+        wr[q] = blob + (upq[q] ? L.up_off : 0) + (size_t) rr[q] * L.gu_row;
+    }
+    const int nb = (int) (L.n_embd / QK), xb = (int) (L.n_embd / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        const block_q8_1* xbase = xq;
+        int off[GRP_NC];
+        if constexpr (LX) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < n * xb; i += 256) {
+                const int c = i / xb, j = i - c * xb;
+                memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
+            }
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_XMAX;
+            xbase = s_x;
+        } else {
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+        }
+        if constexpr (LX) __syncthreads();
+        if (!live) continue;
+        float s[RPW][GRP_NC];
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
+        for (int k = lane; k < nb * IPB; k += 32) {
+            const int kbx = k / IPB, iqs = STEP * (k % IPB);
+            S::W w[RPW];
+#pragma unroll
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] += S::apply(w[q], xbase + off[c] + kbx * XB, iqs);
+        }
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n && lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = s[q][c];
+    }
+}
+
+template<int D, bool LX = true, int RPW = 4>
+__global__ void __launch_bounds__(256) fn_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                      const int32_t* __restrict__ grp_start,
+                                                      const int32_t* __restrict__ n_groups,
+                                                      const int32_t* __restrict__ ent_dst,
+                                                      const block_q8_1* __restrict__ hq,
+                                                      NativeExpertLayout L, float* __restrict__ out) {
+    using F = Fmt<D>; using S = Split<D>;
+    constexpr int QK = F::qk, IPB = F::ipb, STEP = F::step, XB = QK / 32;
+    __shared__ block_q8_1 s_h[LX ? GRP_NC * S26_HMAX : 1];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = blockIdx.x * 8 * RPW + warp;
+    const bool live = r0 + 8 * (RPW - 1) < L.n_embd;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const uint8_t* wr[RPW];
+#pragma unroll
+    for (int q = 0; q < RPW; ++q) wr[q] = blob + L.down_off + (size_t) (r0 + 8 * q) * L.d_row;
+    const int nb = (int) (L.n_ff / QK), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    for (int e = e0; e < e1; e += GRP_NC) {
+        const int n = min(GRP_NC, e1 - e);
+        const block_q8_1* hbase = hq;
+        int off[GRP_NC];
+        if constexpr (LX) {
+            __syncthreads();
+            for (int i = threadIdx.x; i < n * hb; i += 256) {
+                const int c = i / hb, j = i - c * hb;
+                memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
+            }
+            __syncthreads();
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * S26_HMAX;
+            hbase = s_h;
+        } else {
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+        }
+        if (!live) continue;
+        float s[RPW][GRP_NC];
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
+        for (int k = lane; k < nb * IPB; k += 32) {
+            const int kbx = k / IPB, iqs = STEP * (k % IPB);
+            S::W w[RPW];
+#pragma unroll
+            for (int q = 0; q < RPW; ++q) w[q] = S::load(wr[q], kbx, iqs);
+#pragma unroll
+            for (int q = 0; q < RPW; ++q)
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c)
+                    if (c < n) s[q][c] += S::apply(w[q], hbase + off[c] + kbx * XB, iqs);
+        }
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n) s[q][c] = warp_sum(s[q][c]);
+#pragma unroll
+        for (int q = 0; q < RPW; ++q)
+#pragma unroll
+            for (int c = 0; c < GRP_NC; ++c)
+                if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r0 + 8 * q] = s[q][c];
+    }
+}
+
+template<int GU, int D>
+void fn_launch_experts(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
+                       const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                       const int32_t* ent_dst, const int32_t* ent_tok, const block_q8_1* X,
+                       float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh) {
+    constexpr int RG = 4, RD = 4;
+    const dim3 ggu((unsigned) (2 * L.n_ff / (GU_ROWS * RG)), (unsigned) cap_groups);
+    fn_gu_kernel<GU><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
+    const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
+    fn_down_kernel<D><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+}
+
 template<bool LT, bool LX, int RG, int RD, bool SL = false, bool FQ = false, bool TS = false, int BD = 0>
 void s26_launch_l(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok,
@@ -9044,6 +9208,25 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         else s26_launch_l<true, true, 4, 4, true, true>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h,
                                                         hq, out, (long long) cap_entries * L.n_ff);
         check("native_expert_grouped (v2)");
+        return;
+    }
+    // FN IQ3_S: the same multi-column schedule for the other mixed expert formats of Flash-Next
+    // (gate/up 18 IQ3_XXS, 22 IQ2_S, 23 IQ4_XS; down 42 Q2_0).  Opt-in with STRATA_EXPERT_V2=1.
+    if (v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.n_embd == 2560 && L.n_ff == 640 &&
+        (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
+        (L.d_type == 20 || L.d_type == 42)) {
+        const long long nh = (long long) cap_entries * L.n_ff;
+#define FN_V2(G, D) fn_launch_experts<G, D>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, X, gate, up, h, hq, out, nh)
+        if (L.gu_type == 18 && L.d_type == 20) FN_V2(18, 20);
+        else if (L.gu_type == 18 && L.d_type == 42) FN_V2(18, 42);
+        else if (L.gu_type == 21 && L.d_type == 20) FN_V2(21, 20);
+        else if (L.gu_type == 21 && L.d_type == 42) FN_V2(21, 42);
+        else if (L.gu_type == 22 && L.d_type == 20) FN_V2(22, 20);
+        else if (L.gu_type == 22 && L.d_type == 42) FN_V2(22, 42);
+        else if (L.gu_type == 23 && L.d_type == 20) FN_V2(23, 20);
+        else FN_V2(23, 42);
+#undef FN_V2
+        check("native_expert_grouped (fn_v2)");
         return;
     }
     // stream B: UD-Q4_K_XL's Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down (see S27 above)

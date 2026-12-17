@@ -421,6 +421,13 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **首块验证**：64-token 冒烟 base vs `STRATA_SIDE=1` 输出 token 序列**完全相同**（日志 `output : ...` 一致），无 DCC/NaN/崩溃/重试。384-token ABBA：R=4 固定版 base 63.21/63.43（中位63.32） vs flag 60.46/63.16（61.81），−2.4%；自适应 R=16/4 版 base 63.85/63.99（63.92） vs flag 63.67/63.21（63.44），−0.75%；wait-for-rings 15.0→15.1 ms 基本不变。**Sideways Q8 在 FN 上无收益、暂不采用，只是搭好通用内核/接线底座**；工具链/分支与日志可复用。
 - **接下来（全面移植主线）**：(1) 在 `exp/fn-iq3s-full` 实现 FN 专属 pinned-RAM 直读的 MoE 专家 phase，覆盖类型 18/22/21/23 与 down 20/42，并用 R3 的寄存器/Sideways 思路而非复用 `native_expert_grouped`直读；(2) 接 R4 verify 的 hit/miss 路径与 LRU 读穿，逐步把 CPU pool 从 decode 移出，保留 MTP（不做直接照搬的 DFlash2 DQ/H2）；(3) 再做整层常驻、phase 间 IC 预取、懒 GDN 提交与预提交；NG 用运行时 CU/CU=2×WGP 自适应，不写死40。
 
+## 0.17 全面移植第二块：FN 六格式多列专家内核（opt-in）；现有 EXPDEC/R2 排除
+
+- **代码**：在 `iq_kernels.cu` 增加 `fn_gu_kernel<GU>` / `fn_down_kernel<D>` / `fn_launch_experts<GU,D>`，沿用 S26 的“权重块 decode 一次、多 entry 复用、激活进 LDS、每 warp 4 行（RPW=4）、每批 GRP_NC=4 entries”结构；使用现有 `Split<TY>` 覆盖 gate/up 的 18/21/22/23 与 down 的 20/42。入口仅 `STRATA_EXPERT_V2=1` 且 `n_embd=2560, n_ff=640`（FN）时启用；原来的 special S26（21+20）仍先命中，其余层走新通用 kernel。默认不启用。
+- **验证**：重编通过。64-token base vs `STRATA_EXPERT_V2=1` 输出 token 序列逐字一致、无重试。384-token 单块 ABBA：base 64.78 / 63.35（中位64.07），flag 62.68 / 62.80（中位62.74）→ **−2.07%**；wait 均值 15.057→15.180 ms，CPU pool 的差异主要是同一窗口路由的 distinct experts/round 波动。4/4 valid、无重试。**不采用为默认**，仅保留作后续 FN 专用常驻/直读内核的代码基础。
+- **排除两个现成旁路**（同一 build/profile，384-token，opt-in env）：`STRATA_EXPDEC=1` 中位 base63.19 → flag22.38 tok/s（大幅退化，4/4 valid；不能用于 gfx1030 FN）；`STRATA_EXP_MODE=2`（AMD R2 两行/warp）base62.925 → flag62.765（约−0.25%，持平/噪声；有2次 arena FAILED 重试，最终4/4 valid）。结论：现有通用 grouped/NativeExpert 内核（无论默认/EXPDEC/AMD R2）都无法提供 R3 级 CPU-free 加速，继续在这层微调没有意义。
+- **下一步硬骨头**：把专家执行从“每次 grouped 启动 + CPU pool 承担60% misses”改为 R3 模式：GPU 直接读 pinned host RAM（`RR` 风格）或常驻槽（`RT/LRU`），并把多列寄存器会话扩展到 FN 六种格式；之后才是整层常驻/phase overlap。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
-§0.6–0.16 已完成：…§0.13 draft-vocab en 英文/code +3.8%（仅条件候选）；§0.14 prefetch 4096 无益/中文 −22.1%；§0.15 pool/host-core/spec 均无益；§0.16 全面移植启动，新建 `exp/fn-iq3s-full`，已落 FN 通用 Q8 Sideways 底座（无收益、opt-in）。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 GPU 直读 MoE/整层常驻**（类型18/22/21/23 + down20/42），Knapsack 等可并行后置。
+§0.6–0.17 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。

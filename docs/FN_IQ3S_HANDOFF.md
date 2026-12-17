@@ -2,7 +2,7 @@
 
 ## 0. 先读哪些
 
-- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.16（最新：§0.15 pool-tasks/host-core/spec6/8 全不采用；§0.16 全面移植启动，`exp/fn-iq3s-full` 分支、参考 `exp/rdna2-ng-adaptive`、FN 通用 Q8 Sideways 底座与几何/格式边界）**；§0.3–0.5 是旧 fork 的历史实验。
+- 主记录：[FN_IQ3S_EXPERIMENT.md](FN_IQ3S_EXPERIMENT.md)，尤其 **§0.6–0.17（最新：§0.16 全面移植启动、`exp/fn-iq3s-full`、参考 `exp/rdna2-ng-adaptive`；§0.17 FN 六格式多列专家内核 opt-in、EXPDEC/R2 排除与 CPU-free 下一步）**；§0.3–0.5 是旧 fork 的历史实验。
 - 当前工作树：`E:\Strata-leap-upstream`，分支 `exp/fn-iq3s-upstream`，直接锚定官方 tag `v0.2.33` / `4f07a6b1821ddb9f367ed113d68341d7761b1ceb`。
 - 旧分支档案：`E:\Strata-leap-round3`，`exp/fn-iq3s-leap`（Qwen4-Leap，保留不删；最新 6a7ca76）。
 - 原始日志在各工作树的忽略目录 `bench-fn/`（未入库）。早期评估文档：`C:\Users\weile\Documents\deepseek-harness\default-workspace\Strata-RDNA2-Leap_迁移评估_Qwen3.8-Flash-Next-IQ3_S.md`（结论已被 §0.3–0.5 更新）。
@@ -24,6 +24,7 @@
 - §0.14 `STRATA_IQ_PREFETCH=4096` 中位 66.98→66.77（−0.3%，无益，默认 2048 保持）；en vocab 中文接受率 0.68→0.40、tokens/round 2.3→1.57、tok/s 56.06→43.68（−22.1%）。
 - §0.15 第 4/5 项收尾（patched auto，prompt_long_code 384；pool/host-core 各 8+8 样本，spec 各 4+4）：`--pool-tasks 36` 中位 +0.72%/均值 +0.08%、块方向 −3.2%/+0.9%/+1.6%/+0.9%（自动 18 保持）；`--host-core sibling` 中位 +0.20%/均值 +0.26%、四块 +0.1%/+0.9%/+0.7%/−0.7%（默认 first 保持）；`--spec 6` −1.2%（实际窗口 6→8，轮次 −21% 但每轮成本上升）；`--spec 8` −13.4%（verify 仍封顶 8，过度起草致接受率 0.80→0.61、T8 占 46–60/84–91 轮）。三项均不采用，下一项 Knapsack 目标专属 expert profile。
 - §0.16 全面移植已启动：新分支 `exp/fn-iq3s-full`（自 7922d9593）；参考源为 `exp/rdna2-ng-adaptive`（`ecb8ebde2`，含 WGP→CU×2、运行时 NG 40/60/72）。**切勿照搬 Qwen4 的 q4_lite 常量**：FN 是 48L/2560 hidden/512 experts top10/FF640，专家类型 gate/up 18/22/21/23、down 20/42，当前源码仅 Qwen4 12/13/14/23。第一块代码：`rdna_side_q8.cuh` + native_mmvq hook（`STRATA_SIDE` bit1，仅 gfx103x，opt-in），支持 FN 640/2560/6144 列，但实测 384-token −0.75%~−2.4%、wait 不变、64-token 输出完全一致，**无收益，不作默认**。诊断：`--pcie-frac1` 51.57 tok/s（wait47.9）、再加 `--pcie-mode direct` 37.5 tok/s（wait67.9），说明通用 GPU-PCIe 路径无法替代 R3 专用内核。下一步做 FN 专属 GPU 直读 MoE（六种格式）、LRU 读穿与整层常驻，MTP 保留。
+- §0.17 在 `iq_kernels.cu` 加 `fn_gu_kernel/fn_down_kernel/fn_launch_experts`，用 `Split<TY>` 扩成 FN 六格式多列内核（`STRATA_EXPERT_V2=1` opt-in；原21/20 S26 先行，其余39层走新通用 kernel）。64-token 输出逐字一致；384-token ABBA base64.07→flag62.74（−2.07%）、wait15.06→15.18 ms，**不采用**。`STRATA_EXPDEC=1` 退化至22.38 tok/s，`STRATA_EXP_MODE=2` 62.93→62.77（持平），两者排除。下一步必须做 pinned-RAM 直读/RT 常驻（R3 机制），不再在 grouped kernel 上打磨。
 - §0.11 原排序实测（一）：`STRATA_IQ3S_MT1=1` 在本机 AMD 是 no-op（`cpu_gather_fast` 要求 GenuineIntel）；`--mtp-q4 all` 2×4 ABBA base 中位 48.23 对 flag 49.14（+1.9%，两块同向），draft 7.64→6.18 ms/轮、接受率 0.793→0.804、槽位约同；`STRATA_HC_REQ8=1` 首块 −2.2%（槽位 +180，但接受率略降）。详细 §0.11。
 
 ## 2. 不要做 / 约束
