@@ -4607,20 +4607,18 @@ __global__ void s26_swiglu_q8_1_kernel(const float* __restrict__ gate, const flo
 // The values are Split<TY>::load/apply: a weight chunk is decoded once and applied to all entries of
 // the expert chunk, so this is bitwise equal to the per-entry grouped kernels while reading each blob once.
 template<int GU, bool LX = true, int RPW = 4>
-__global__ void __launch_bounds__(256) fn_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                    const int32_t* __restrict__ grp_start,
-                                                    const int32_t* __restrict__ n_groups,
-                                                    const int32_t* __restrict__ ent_tok,
-                                                    const block_q8_1* __restrict__ xq,
-                                                    NativeExpertLayout L,
-                                                    float* __restrict__ gate, float* __restrict__ up) {
+__device__ __forceinline__ void fn_gu_job(const int g, const int tile,
+                                          const unsigned long long* __restrict__ grp_ptr,
+                                          const int32_t* __restrict__ grp_start,
+                                          const int32_t* __restrict__ ent_tok,
+                                          const block_q8_1* __restrict__ xq,
+                                          const NativeExpertLayout& L,
+                                          float* __restrict__ gate, float* __restrict__ up,
+                                          block_q8_1* s_x) {
     using F = Fmt<GU>; using S = Split<GU>;
     constexpr int QK = F::qk, IPB = F::ipb, STEP = F::step, XB = QK / 32;
-    __shared__ block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
-    const int g = blockIdx.y;
-    if (g >= *n_groups) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = blockIdx.x * GU_ROWS * RPW + warp;
+    const int row0 = tile * GU_ROWS * RPW + warp;
     const bool live = row0 + GU_ROWS * (RPW - 1) < 2 * L.n_ff;
     const uint8_t* blob = (const uint8_t*) grp_ptr[g];
     const uint8_t* wr[RPW];
@@ -4680,6 +4678,75 @@ __global__ void __launch_bounds__(256) fn_gu_kernel(const unsigned long long* __
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c)
                 if (c < n && lane == c) (upq[q] ? up : gate)[(size_t) (e + c) * L.n_ff + rr[q]] = s[q][c];
+    }
+}
+
+template<int GU, bool LX = true, int RPW = 4>
+__global__ void __launch_bounds__(256) fn_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                    const int32_t* __restrict__ grp_start,
+                                                    const int32_t* __restrict__ n_groups,
+                                                    const int32_t* __restrict__ ent_tok,
+                                                    const block_q8_1* __restrict__ xq,
+                                                    NativeExpertLayout L,
+                                                    float* __restrict__ gate, float* __restrict__ up) {
+    __shared__ block_q8_1 s_x[LX ? GRP_NC * S26_XMAX : 1];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    fn_gu_job<GU, LX, RPW>(g, (int) blockIdx.x, grp_ptr, grp_start, ent_tok, xq, L, gate, up, s_x);
+}
+
+// STRATA_FN_CLAIM: one work-claiming launch does the resident-hit gate/up tiles AND the read-through blob copies.
+// Thread 0 of every block takes the next job from one atomic counter; every thread reads it through shared memory
+// (the claim is the end test).  j < n_compute is the (group, row tile) gate/up job, the rest are copy chunks of
+// chunk uint4 elements, so the copy runs while the hit gate/up is still computing.  No block has a fixed role:
+// a block that finishes a compute job claims the next copy job and vice versa (blockIdx is not a role).
+template<int GU, int RPW = 4>
+__global__ void __launch_bounds__(256) fn_gu_claim_kernel(
+        const unsigned long long* __restrict__ grp_ptr,
+        const int32_t* __restrict__ grp_start,
+        const int32_t* __restrict__ n_groups,
+        const int32_t* __restrict__ ent_tok,
+        const block_q8_1* __restrict__ xq,
+        NativeExpertLayout L,
+        float* __restrict__ gate, float* __restrict__ up,
+        const unsigned long long* __restrict__ copy_src,
+        const int32_t* __restrict__ copy_n,
+        uint4* __restrict__ copy_base,
+        const unsigned long long* __restrict__ copy_dst,
+        int copy_per, int chunk, int mix,
+        uint32_t* __restrict__ claim) {
+    __shared__ block_q8_1 s_x[GRP_NC * S26_XMAX];
+    __shared__ int s_job;
+    const int ntiles = (int) (2 * L.n_ff / (GU_ROWS * RPW));
+    const long long ncomp = (long long) ntiles * (long long) (*n_groups);
+    const long long total = (long long) (*copy_n) * (long long) copy_per;
+    const long long ncopy = (total + chunk - 1) / chunk;
+    const long long njobs = ncomp + ncopy;
+    for (;;) {
+        __syncthreads();
+        if (threadIdx.x == 0) s_job = (int) atomicAdd((unsigned int*) claim, 1u);
+        __syncthreads();
+        const long long j = s_job;
+        if (j >= njobs) return;
+        bool iscomp = j < ncomp;                 // default order: all compute tiles, then the copy chunks
+        long long jc = j, jcopy = j - ncomp;
+        if (mix) {                               // STRATA_FN_CLAIM_MIX: Bresenham-spread the compute tiles over the copies
+            const long long cb = j * ncomp / njobs, ca = (j + 1) * ncomp / njobs;
+            iscomp = ca > cb;
+            jc = cb;
+            jcopy = j - cb;
+        }
+        if (iscomp) {
+            fn_gu_job<GU, true, RPW>((int) (jc / ntiles), (int) (jc % ntiles), grp_ptr, grp_start, ent_tok, xq, L, gate, up, s_x);
+        } else {
+            const long long c0 = jcopy * (long long) chunk;
+            const long long c1 = c0 + (long long) chunk < total ? c0 + (long long) chunk : total;
+            for (long long i = c0 + threadIdx.x; i < c1; i += 256) {
+                const long long k = i / copy_per, off = i - k * copy_per;
+                uint4* d = copy_dst != nullptr && copy_dst[k] != 0 ? (uint4*) copy_dst[k] : copy_base + k * copy_per;
+                d[off] = ((const uint4*) copy_src[k])[off];
+            }
+        }
     }
 }
 
@@ -4764,6 +4831,26 @@ void fn_launch_experts(const NativeExpertLayout& L, int64_t cap_groups, cudaStre
     const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
     fn_down_kernel<D><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
+
+template<int GU, int D>
+void fn_launch_experts_claim(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s,
+                             const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                             const int32_t* ent_dst, const int32_t* ent_tok, const block_q8_1* X,
+                             float* gate, float* up, float* h, block_q8_1* hq, float* out, long long nh,
+                             const unsigned long long* copy_src, const int32_t* copy_n, uint4* copy_base,
+                             int copy_per, const unsigned long long* copy_dst, uint32_t* claim, int grid, int chunk,
+                             int mix) {
+    constexpr int RG = 4, RD = 4;
+    const int ntiles = (int) (2 * L.n_ff / (GU_ROWS * RG));
+    if (grid <= 0) grid = ntiles * (int) cap_groups;
+    cudaMemsetAsync(claim, 0, sizeof(uint32_t), s);
+    fn_gu_claim_kernel<GU><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up,
+                                                copy_src, copy_n, copy_base, copy_dst, copy_per, chunk, mix, claim);
+    s26_swiglu_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, nh);
+    const dim3 gd((unsigned) (L.n_embd / (8 * RD)), (unsigned) cap_groups);
+    fn_down_kernel<D><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+}
+
 
 template<bool LT, bool LX, int RG, int RD, bool SL = false, bool FQ = false, bool TS = false, int BD = 0>
 void s26_launch_l(const NativeExpertLayout& L, int64_t cap_groups, cudaStream_t s, const unsigned long long* grp_ptr,
@@ -6270,6 +6357,50 @@ constexpr bool nib_layout(const NativeExpertLayout& L) {
 }
 
 }  // namespace
+
+// STRATA_FN_CLAIM: the FN resident-hit grouped call (the gate/up work-claiming launch above plus SwiGLU/q8_1 and
+// the down projection).  copy_src/copy_n/copy_dst are fn_resident_plan's: the read-through copies run in the
+// gate/up launch's spare blocks.  Only the FN six-format V2 kernels are taken (the caller is the fn_ok branch).
+void fn_expert_grouped_claim(const NativeExpertLayout& L, int64_t cap_groups, int64_t cap_entries, void* stream,
+                             const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                             const int32_t* ent_dst, const int32_t* ent_tok, const void* x_q8_1, void* scratch,
+                             float* out, const unsigned long long* copy_src, const int32_t* copy_n,
+                             void* staging, int64_t copy_per, const unsigned long long* copy_dst,
+                             uint32_t* claim, int grid) {
+    cudaStream_t s = (cudaStream_t) stream;
+    const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+    float* gate = (float*) scratch;
+    float* up = (float*) ((uint8_t*) scratch + fa);
+    float* h = (float*) ((uint8_t*) scratch + 2 * fa);
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    static const int chunk = [] {
+        const char* v = std::getenv("STRATA_FN_CLAIM_CHUNK");
+        return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 512;
+    }();
+    static const int mix = [] {
+        const char* v = std::getenv("STRATA_FN_CLAIM_MIX");
+        return v == nullptr ? 1 : (std::atoi(v) != 0 ? 1 : 0);   // default on: the sequential (compute-first) order was no faster
+    }();
+    const long long nh = (long long) cap_entries * L.n_ff;
+#define FN_CLAIM(G, D) fn_launch_experts_claim<G, D>(L, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, \
+        X, gate, up, h, hq, out, nh, copy_src, copy_n, (uint4*) staging, (int) copy_per, copy_dst, claim, grid, chunk, mix)
+    const int gu = (int) L.gu_type, dn = (int) L.d_type;
+    if (gu == 18 && dn == 20) FN_CLAIM(18, 20);
+    else if (gu == 18 && dn == 42) FN_CLAIM(18, 42);
+    else if (gu == 21 && dn == 20) FN_CLAIM(21, 20);
+    else if (gu == 21 && dn == 42) FN_CLAIM(21, 42);
+    else if (gu == 22 && dn == 20) FN_CLAIM(22, 20);
+    else if (gu == 22 && dn == 42) FN_CLAIM(22, 42);
+    else if (gu == 23 && dn == 20) FN_CLAIM(23, 20);
+    else if (gu == 23 && dn == 42) FN_CLAIM(23, 42);
+    else {
+        std::fprintf(stderr, "fn_expert_grouped_claim: no FN V2 kernel for gu %d down %d\n", gu, dn);
+        std::exit(1);
+    }
+#undef FN_CLAIM
+    check("native_expert_grouped (fn claim)");
+}
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 bool iq_old_kernels() { return g_old_kernels; }

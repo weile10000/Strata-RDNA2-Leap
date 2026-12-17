@@ -943,6 +943,7 @@ Verifier::~Verifier() {
     if (fn_ev_plan_) cudaEventDestroy(fn_ev_plan_);
     if (fn_ev_copy_) cudaEventDestroy(fn_ev_copy_);
     if (fn_plan2_) cudaFree(fn_plan2_);
+    if (fn_claim_) cudaFree(fn_claim_);
     for (cudaStream_t s : df_side_)
         if (s) cudaStreamDestroy(s);
     if (df_fork_) cudaEventDestroy(df_fork_);
@@ -1795,6 +1796,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 cudaMalloc((void**) &fn_stats_, 4 * sizeof(uint32_t)) != cudaSuccess ||
                 cudaMemset(fn_stats_, 0, 4 * sizeof(uint32_t)) != cudaSuccess ||
                 cudaMalloc((void**) &fn_plan2_, (size_t) plan_i32_ * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc((void**) &fn_claim_, sizeof(uint32_t)) != cudaSuccess ||
+                cudaMemset(fn_claim_, 0, sizeof(uint32_t)) != cudaSuccess ||
                 cudaEventCreateWithFlags(&fn_ev_plan_, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&fn_ev_copy_, cudaEventDisableTiming) != cudaSuccess) {
                 cudaGetLastError();
@@ -4379,6 +4382,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const unsigned long long* p2_ptr = (const unsigned long long*) (fn_plan2_ + p2_ptr_off);
             static const bool fn_overlap = [] { const char* v = std::getenv("STRATA_FN_OVERLAP"); return v != nullptr && std::atoi(v) != 0; }();   // opt-in: measured slower, see docs §0.19
             static const int fn_copy_grid = [] { const char* v = std::getenv("STRATA_FN_COPY_GRID"); return v != nullptr ? std::atoi(v) : 384; }();
+            static const bool fn_claim = [] { const char* v = std::getenv("STRATA_FN_CLAIM"); return v != nullptr && std::atoi(v) != 0; }();
+            static const int fn_claim_grid = [] { const char* v = std::getenv("STRATA_FN_CLAIM_GRID"); return v != nullptr ? std::atoi(v) : 0; }();
             if (fn_overlap && fn_ev_plan_ != nullptr && fn_ev_copy_ != nullptr && copy_ != nullptr) {
                 cudaEventRecord(fn_ev_plan_, cs);
                 cudaStreamWaitEvent(copy_, fn_ev_plan_, 0);
@@ -4389,6 +4394,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 21, grp);
                 cudaStreamWaitEvent(cs, fn_ev_copy_, 0);
                 stamp(l, 22, grp);
+                grouped(p2_ptr, p2_start, p2_counts, p2_dst, p2_tok, 0, parts_out, false);
+            } else if (fn_claim) {
+                // STRATA_FN_CLAIM: the hit gate/up tiles and the read-through copies share one work-claiming grid,
+                // then the hit SwiGLU/q8_1 + down; every copy is done when that launch returns.
+                const auto& f = lay.fmt[(size_t) l];
+                NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                strata::kernels::fn_expert_grouped_claim(L, cap, cap, cs, p_ptr, p_start, p_counts, p_dst, p_tok,
+                                                         nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_,
+                                                         parts_out, fn_copy_src_, fn_copy_n_, staging_,
+                                                         (int64_t) lay.blob_bytes(l) / 16, fn_copy_dst_, fn_claim_,
+                                                         fn_claim_grid);
+                stamp(l, 21, grp);
                 grouped(p2_ptr, p2_start, p2_counts, p2_dst, p2_tok, 0, parts_out, false);
             } else {
                 strata::kernels::fetch_blobs(fn_copy_src_, fn_copy_n_, staging_, (int64_t) lay.blob_bytes(l),

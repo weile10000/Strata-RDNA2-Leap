@@ -95,6 +95,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups = 0);
+/// STRATA_FN_CLAIM (exp/fn-iq3s-full): the FN resident-hit grouped call whose gate/up launch is one work-claiming
+/// grid - its jobs are the hit (group, row tile) gate/up tiles, then the read-through blob copy chunks (copy_src,
+/// copy_n, copy_dst as fn_resident_plan wrote them; staging/copy_per = the per-blob uint4 count).  The same grid
+/// copies and computes, no block has a fixed role.  FN six-format V2 shapes only (the fn_ok branch).
+void fn_expert_grouped_claim(const NativeExpertLayout& L, int64_t cap_groups, int64_t cap_entries, void* stream,
+                             const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                             const int32_t* ent_dst, const int32_t* ent_tok, const void* x_q8_1, void* scratch,
+                             float* out, const unsigned long long* copy_src, const int32_t* copy_n,
+                             void* staging, int64_t copy_per, const unsigned long long* copy_dst, uint32_t* claim,
+                             int grid);
 /// Addition 2 Stage 2: R9700 fused MoE GU + atomic-weighted-combine DOWN directly into bo_ (skips combine_k_vec4 & parts_out).
 bool native_expert_grouped_atomic_r97(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
                                       const int32_t* grp_start, const int32_t* n_groups,

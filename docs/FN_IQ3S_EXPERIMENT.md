@@ -457,6 +457,20 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **两流 overlap 失败**（`STRATA_FN_OVERLAP=1`，默认关）：T4 总 58.87 → **71.09 ms**（window cost 63.23 → 74.99）；stamp：hit grouped 3.5 → **40.5 ms**（31.058 GDN + 9.480 QSA，被 copy kernel 饿死），waitcopy 6.9，miss grouped 3.5。copy grid 从 384 降到 96/48 结果一样（70.44 / 69.79）。→ 两个流的 copy kernel 与 hit grouped 并发把 hit 计算拖慢 ~9 倍，比串行还慢，不采用（代码保留 opt-in）。要 overlap 只能在**同一个 kernel 内**做（同 grid 的 copy blocks）或整层 work-claiming 常驻程序。
 - **模拟**（`bench-fn/sim_route*.py`，`route-base.txt` 的 5712 条 layer-window）：LRU C=61 = 56.4%（实测 58.9%），LFU decay 0.8 = 58.8%，static top-61 = 61.3%，LRU+pin40 = 61.8%，Belady C=61 = **73.2%**（C=100 83.0%）；admission/LRU-2/2Q 无改善。**纯策略换不来 >80%**。
 - **下一步**：expert 阶段 = plan 1.1 + copy 31.6 + compute 7.4 = 40.2 ms（T4），base 的 expert 是 29.5 ms（CPU pool 27 ms 与 GPU 重叠）。copy 已在 PCIe 上限，命中率 58.9%。要转正必须：同 kernel 内 copy/compute overlap（省 7.4 ms）或整层常驻程序（非专家 18.1 ms 的 launch 开销），或更大 slot 预算（2917→? 槽）——不是再调 cache 策略。
+
+## 0.20 全面移植第五块：同 kernel 的 work-claiming copy/compute overlap（`STRATA_FN_CLAIM=1`，mix 默认）
+
+- **目标/代码**：§0.19 的 expert 阶段 = plan 1.14 + copy 31.6 + grouped 7.4 ms，两流 overlap 被 copy kernel 饿死；本轮把 hit gate/up 的 `fn_gu_kernel` 与 copy chunk 放进**同一个 grid 的一个 atomic job counter**。
+  - `iq_kernels.cu`：`fn_gu_kernel` 的 body 抽成 device `fn_gu_job(g, tile, ...)`（原 kernel 仍 `blockIdx.y=g, blockIdx.x=tile`，缺省路径行为不变）。新 `fn_gu_claim_kernel<GU>`：block 循环里 thread 0 `atomicAdd(claim,1)` → shared `s_job` → `__syncthreads` 后全块读；**`j >= njobs` 就 return（claim 即 end test）**。job 空间 = `ncomp = ntiles * (*n_groups)` 个 hit `(group,row tile)` gate/up tile + `ncopy = ceil(copy_n*copy_per/chunk)` 个 copy chunk（默认 chunk 512 uint4 = 8 KB，`copy_dst[k]?slot:staging` 语义同 `fetch_blobs_kernel`）。
+  - **`STRATA_FN_CLAIM_MIX`（默认 1）**：Bresenham 把 compute tile 均布到 copy chunks 之间（`cb=j*ncomp/njobs; ca=(j+1)*ncomp/njobs; ca>cb → compute cb，else copy j-cb`）。`=0` 为顺序 compute-first（先 600 个 gate/up tile 后被 copy 占满）——实测**没有**重叠。
+  - `fn_launch_experts_claim<GU,D>`：`cudaMemsetAsync(claim,0,4,s)` → claim GU kernel → `s26_swiglu_q8_1` → hit `fn_down_kernel`。导出 wrapper `fn_expert_grouped_claim`（必须在 iq_kernels.cu 的匿名 namespace **之外**，否则链接不到）；`verify.cpp` 的 fn_ok 分支把它替掉 hit `grouped(...)`，随后照旧 `grouped(p2 …)` miss。新 device counter `fn_claim_`（verify.hpp 成员 + cudaMalloc + 析构 free）。
+  - 额外可调 env：`STRATA_FN_CLAIM_CHUNK`（uint4/chunk，默认 512）、`STRATA_FN_CLAIM_GRID`（默认 0 → `ntiles×cap_groups`）。
+- **对拍**：64-token `output :` 与 resident 版逐字一致（315 字符）；384-token claim/res 输出均 1718 字符逐字相同；resident 统计也完全相同（85760 hit / 60136 miss / 59180 admitted）。
+- **诊断**：顺序 claim（compute-first）T4 **59.19** vs res 58.84 → 无重叠（stamp: waitB 36.58 + copy+combine 3.41 = 39.99，claim kernel ≈ copy+hit-gu 之和）。改 mix 后 T4 **56.20** vs res 58.84，64-token 45.04 vs 43.77 tok/s（stamp：waitB 33.87，miss grouped 3.18）。**注意**：一次 mix 运行遇到 VRAM 漂移（`fn slots 1845` vs 常态 2918，捕获时 free 5653 vs 1479 MiB）→ T4 75.22、tok/s 34.69、hit/miss 12.16/11.96，是槽位变少不是代码；重跑回到 2918 槽后 56.20。
+- **扫描（无稳定收益，不改默认）**：chunk 128/256/512/1024/2048 → T4 56.06/56.18/55.79/55.69/56.79（`bench-fn/fnclaim-chunk-sweep/`）；grid 256/512/800/1200/0(=1600) → 56.10/55.70/55.86/56.21/56.22（`fnclaim-grid-sweep/`）；都在 ~±0.5 ms 噪声内。
+- **384 三臂 ABBA**（`bench-fn/fnclaim-abba384a/`，order base,res,claim,claim,res,base，6 轮全 valid）：base **61.43 / 62.20（中位 61.82）**；res（`STRATA_FN_RESIDENT=1`）**47.46 / 47.46**；claim（+`STRATA_FN_CLAIM=1`）**49.05 / 49.16（中位 49.11）** → claim 对 res **+3.5%**，对 base **−20.6%**（§0.19 是 −22.6%）。三组 resident 统计一致，输出一致。
+- **结论**：`STRATA_FN_CLAIM=1`（在 `STRATA_FN_RESIDENT=1` 下）optim-in；重叠只能盖住一部分 hit gate/up：claim kernel 33.87 vs 纯 copy 31.6 → 约 2.6 ms 收益。尚未转正；下一步依次：slot 预算（2917→~3935，C=61→82 模拟 64.5%，−4.2 ms）、静态热集 pin/LFU（+2–4 点，−1.5–2.5 ms）、miss gate/up 的 per-group copy-ready（再藏 ~3.2 ms）、整层常驻/融合。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。
