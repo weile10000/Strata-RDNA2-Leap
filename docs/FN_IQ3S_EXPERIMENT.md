@@ -637,6 +637,13 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - **评测**：`quality_multiturn.py` 扩为 **13 项**：原 4 轮 8K（needle / memory / arithmetic / code）+ 9 个新规则打分题：`en_train_minutes`、`zh_json_city`、`py_is_even`、`needle_4k_early`（4K 上下文、needle 在 10% 位置）、`zh_add_memory`（两轮）、`primes_1_20`、`json_extract_order`、`math_17x23`、`reverse_abcdef`。结果在 `evidence["extra_tasks"]`，并入 `score.checks` / `score.passed`。canonical 实跑：**13/13 passed**（`bench-fn/quality-multiturn-upstream0183-auto.json`）。
 
 
+## 0.37 IQ3_S 的「思考挡位」到底有没有效（实测）
+
+- **链路**：DSH 的 `strata-local` 有 `reasoningEfforts`（off→none / low→low / medium→medium / high→high）→ OpenAI 请求的 `reasoning_effort` → Terminal serve 的 `effort_kwargs`（`Qwen` 家族默认表：none/off→`enable_thinking:false`；low→low；medium→medium；high→xhigh；xhigh→xhigh）→ 模板 `chat_template.jinja`：`xhigh`/`low` 会往 system 里插一句 reasoning 指令，**`medium` 什么都不加**（模板默认 xhigh），`high` 等同 xhigh。
+- **实测**（canonical profile，port 8093，同一个球拍题 temp0）：default reasoning 156 字符/58 tokens；**none(off) → reasoning 0**（只 2 tokens 答 "5"）；low 186/91；medium 235/107；high/xhigh 176/62（两者逐字相同）；prompt tokens 分别 94/54/82/52/94/94 → 档位确实改变 prompt（插了不同指令）。另测 `reasoning_budget_tokens:32` → reasoning 49 tokens 时被强制收尾（"I have thought about this long enough; time…"），说明预算 cap 生效。
+- **结论**：档位调节**有效但只是提示词级**：`off/none` 可靠地关掉 thinking；`low`/`high(xhigh)` 只差一句 system 指令；**`medium` 不特殊（反而没有默认的 xhigh 指令）**；档位**不改** thinking 上限——上限固定来自 profile 的 `reasoning_budget_tokens: 2048`（可按请求传 `reasoning_budget_tokens` 硬控）。要真正控思考长度，用 off 或 budget。
+
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
 §0.6–0.19 已完成：…§0.16 全面移植启动，`exp/fn-iq3s-full` 加 FN Q8 Sideways（无收益、opt-in）；§0.17 加 FN 六格式多列专家内核（输出一致、−2.07%，opt-in），并排除 EXPDEC/EXP_MODE=2。下一步优先在 `exp/fn-iq3s-full` 做 **FN 专属 pinned-RAM 直读/RT 常驻专家**，不再在默认 grouped kernel 上微调。
