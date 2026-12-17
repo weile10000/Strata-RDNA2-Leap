@@ -390,6 +390,19 @@ RX 6800 XT 16 GB / Windows HIP；`prompt_long_code.txt`（75 prompt tokens），
 - `STRATA_IQ3S_MT1=1` 在 AMD 上是 no-op（§0.11 A），重启不改变。
 - 结论：健康态基线是 **66.17 tok/s（384-token 单轮）**；不要再拿 49 左右的降速数字做基线。前两个候选在健康态无收益；按 §0.9D，下一项是 `STRATA_IQ_PREFETCH` 等（也可补测 `--draft-vocab en`）。
 
+## 0.13 重启后干净态：`--draft-vocab en` 正向 +3.8%（候选）
+
+- 条件同 §0.12 健康态：patched 0.1.83 build + `upstream0183-auto.json`，在 flag 臂追加 `--mtp-draft-vocab E:/Strata-leap-upstream/terminal/data/draft_vocab_en.bin`（上游自带 en 子集；`--mtp` 仍指 rt）。384-token prompt_long_code。2×4 ABBA：块1 `base,flag,flag,base`、块2 `flag,base,base,flag`。
+- **结果**：base 66.49 / 66.84 + 63.34 / 64.29（**中位 65.39**，均值 65.24）；flag 68.96 / 67.81 + 67.60 / 67.94（**中位 67.88**，均值 68.08）→ **中位 +3.8%、均值 +4.3%**；块差 +2.6% / +6.2%。块2 的 base 偏低（gate/up 24.6–24.7、slots 3409/3238，块1 为 23.0–23.2/3477–3478），有宿主噪声，但块1 干净对比仍有 +2.6%。所有 8 轮 valid；首轮 base 1 次 arena FAILED 已作废重试成功。
+- **机制对得上**：MTP draft head 从 106,299 tokens / 212.9 MiB → **40,525 tokens / 81.2 MiB**；槽位 3478→3547–3555（约 +75）；MTP drafting 中位 4.21→3.32 ms/轮；接受率 0.801–0.823 vs 0.788–0.815（同档）；tokens/round 3.25–3.31 vs 3.24–3.30（基本同）。
+- **判定：有希望（+3.8%，机制清楚），但只能按工作量选择性用**：上游 `DETAILS.md` 明确 en 子集对 CJK “gets almost no drafts”，中文任务会退化；本测是英文/代码 prompt 的收益。未改默认 profile。下一步需对中文 prompt / 8K 多轮质量做门禁，若只在 code/English 工作负载用，需明确切换政策。
+
+## 0.14 第 4 项其余：`STRATA_IQ_PREFETCH=4096` 无益；en vocab 中文 −22.1%
+
+- **`STRATA_IQ_PREFETCH=4096`（重启后健康态，prompt_long_code 384 token）**：ABBA base 66.96 / 67.00（中位 **66.98**）vs flag 66.55 / 66.99（中位 **66.77**）→ **−0.3%（噪声）**。gate/up 23.34/22.96 vs 22.89/22.98 ms、slots 3486/3481 vs 3482/3481。无收益；保持默认 2048。1024 未测。全部 4 轮 valid，无重试。
+- **`--draft-vocab en` 在中文 prompt 的回归**（`F:\本地大模型优化\bench\prompt_chinese.txt`，384 token、同健康态 patched auto 基线，ABBA `base,flag,flag,base`）：base 56.56 / 55.56（中位 **56.06**），flag 43.64 / 43.71（中位 **43.68**）→ **−22.1%**。日志：接受率 0.681/0.663 → 0.396/0.405，tokens/round 2.31/2.24 → 1.57，轮次 166/172 → 245/246；draft ms 3.54–3.61→2.51–2.54（省时间），槽位 3485→3550；但中文草稿几乎都拒收，多出的 45% 轮次拖慢。
+- **结论**：`--draft-vocab en` 的 +3.8% 只在英文/code prompt 成立，中文 −22.1% 不能接受；**不能作为全局默认**。如要在 code/English 专用 serve 副本中使用，需单独 profile + 明确仅限该工作负载；主 `upstream0183-auto.json` 保持默认 CJK vocab。下一步按 §0.9D：`--pool-tasks 36`、`--host-core sibling`、`--spec 6/8`、Knapsack、槽位预算、overlap 等。
+
 ## 1. 下一步（下一会话入口见 `docs/FN_IQ3S_HANDOFF.md`）
 
-§0.6–0.12 已完成：上游锚定、serve 冒烟、配对复核、4 开关 ABBA、8K 多轮质量、自动策略 opt-in、分块大页补丁、Qwen4 早期台阶复盘（§0.8）、DFlash2 0.1.83 重测（§0.9）、MTP 权重核验（§0.10）、原排序前三项实测（§0.11）与重启后干净态复测（§0.12：健康 base 66.17；mtp-q4 无净益、HC_REQ8 −8.2%、MT1 no-op）。下一步按 §0.9D 继续 `STRATA_IQ_PREFETCH` 等；DFlash2 不优先；租约/RG 仍未移植，4 个开关仍不默认启用。
+§0.6–0.14 已完成：…前期 §0.6–0.12 见上；§0.13 `--draft-vocab en` 英文/code +3.8%（候选、需按工作负载）；§0.14 `STRATA_IQ_PREFETCH=4096` 无益、en vocab 中文 −22.1% 不可全局默认。下一步做 `--pool-tasks 36`、`--host-core sibling`、`--spec 6/8`、Knapsack、槽位预算、overlap 等。

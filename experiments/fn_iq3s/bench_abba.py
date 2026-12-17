@@ -22,7 +22,10 @@ ap.add_argument('--order', default='base,flag,flag,base')
 ap.add_argument('--max-new', type=int, default=384)
 ap.add_argument('--timeout', type=int, default=300)
 ap.add_argument('--max-attempts', type=int, default=2)
+ap.add_argument('--prompt-file', type=Path, default=None)
 args = ap.parse_args()
+if args.prompt_file is not None:
+    br.PROMPT = args.prompt_file
 envx = {}
 for e in args.env:
     k, _, v = e.partition('=')
@@ -39,6 +42,7 @@ for i, label in enumerate([x.strip() for x in args.order.split(',') if x.strip()
                      args.max_new, args.out, i, args.timeout, args.max_attempts)
     rec['env_extra'] = envx if isflag else {}
     rec['extra_args'] = extra_args if isflag else []
+    rec['prompt_file'] = str(br.PROMPT)
     records.append(rec)
     (args.out / 'summary.json').write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding='utf-8')
 for label in ('base', 'flag'):
