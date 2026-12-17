@@ -10,6 +10,8 @@ engine/bench/micro/*.dll
 engine/bench/micro/*.txt
 *.log
 build*/
+# FN IQ3_S benchmark logs/scratch output (untracked)
+/bench-fn/
 pack/
 logs/
 __pycache__/
