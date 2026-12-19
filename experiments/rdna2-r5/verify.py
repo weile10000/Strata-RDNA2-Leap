@@ -19,12 +19,14 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
     patches = sorted(HERE.glob("R*/*.patch"))
     for patch in patches:
-        git("read-tree", "fc106643c" if patch.parent.name == "R511" else BASE)
+        git("read-tree", "fc106643c" if patch.parent.name in ("R511", "R512") else BASE)
         git("apply", "--cached", "--check", str(patch))
     git("read-tree", BASE)
     for patch in ("R57/R57.patch", "R59/fix.patch"):
         git("apply", "--cached", str(HERE / patch))
     git("diff", "--cached", "--exit-code", "fc106643c", "--", "engine")
+    for patch in ("R511/candidate.patch", "R512/order.patch"):
+        git("apply", "--cached", str(HERE / patch))
     for symbol in ("PLJ", "SHJ"):
         body = request("test", symbol)
         assert body["messages"][0]["content"][body["strata_prefix"]["chars"]:] == (

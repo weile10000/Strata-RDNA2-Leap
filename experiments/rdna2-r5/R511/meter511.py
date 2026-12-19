@@ -26,7 +26,7 @@ class Meter:
         wr=csv.writer(f);wr.writerow(['ts','gpuDedicatedMiB','gpuSharedMiB','availableMiB','rssMiB','privateMiB'])
         while proc.poll() is None:
             try:
-                m=next((x.memory_info() for x in psutil.Process(proc.pid).children(recursive=True) if x.name().lower() in ('strata.exe','r57.exe','r57d.exe','r57e.exe','r58.exe','r58f.exe','r59a.exe','r59b.exe','r59c.exe','r59d.exe','r510a.exe','r510b.exe','r510c.exe','r510d.exe','r510e.exe','r511.exe','r511a.exe','r511w.exe')),None)
+                m=next((x.memory_info() for x in psutil.Process(proc.pid).children(recursive=True) if x.name().lower() in ('strata.exe','r57.exe','r57d.exe','r57e.exe','r58.exe','r58f.exe','r59a.exe','r59b.exe','r59c.exe','r59d.exe','r510a.exe','r510b.exe','r510c.exe','r510d.exe','r510e.exe','r511.exe','r511a.exe','r511w.exe','r512.exe')),None)
                 wr.writerow([round(time.time(),3),*self.read(),psutil.virtual_memory().available//1048576,m.rss//1048576 if m else 0,m.private//1048576 if m else 0])
             except psutil.Error:pass
             time.sleep(1)

@@ -1,0 +1,40 @@
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -1384,14 +1384,35 @@
+     const u32 dbb = (df == 12u ? 144u : df == 13u ? 176u : 210u);
+     const u32 off = (u32) a.down_off + row * (2u * dbb) + sb * dbb; uint4 r4 = make_uint4(0, 0, 0, 0); Raw w[U];
+     if (fr) fetched(run, step + P_FE - P_DN, 2 * fr, tid);
++    // Restore first-occurrence order for the reduction only. RT places fetched
++    // experts last in the GU plan. Each active expert owns a disjoint token mask.
++    if (fr) {
++        u32* leaders = reinterpret_cast<u32*>(lds);
++        if (tid < 2) leaders[tid] = 0;
++        lbar();
++        uint4 item = make_uint4(0, 0, 0, 0);
++        int bit = 0;
++        if (tid < E) {
++            item = ld<uint4>(a.rec, tid * 16);
++            bit = __builtin_ctzll(item.z | ((unsigned long long) item.w << 32));
++            (void) __hip_atomic_fetch_or(leaders + (bit >> 5), 1u << (bit & 31),
++                                         __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
++        }
++        lbar();
++        if (tid < E) {
++            const unsigned long long mask = leaders[0] | ((unsigned long long) leaders[1] << 32);
++            lr[__builtin_popcountll(mask & ((1ull << bit) - 1))] = item;
++        }
++        lbar();
++    }
+     if (E) {
+-        r4 = rfl4(ld<uint4>(a.rec, 0));
++        r4 = fr ? rfl4(lr[0]) : rfl4(ld<uint4>(a.rec, 0));
+         const uint8_t* p = (const uint8_t*) (r4.x | (unsigned long long) r4.y << 32);
+         if (df == 12u) { for (int u = 0; u < U; ++u) w[u] = get<12>(p, off, sub, u * 576); }
+         else if (df == 13u) { for (int u = 0; u < U; ++u) w[u] = get<13>(p, off, sub, u * 704); }
+         else { for (int u = 0; u < U; ++u) w[u] = get<14>(p, off, sub, u * 840); }
+     }
+-    if (tid < 65) lr[tid] = ld<uint4>(a.rec, tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
++    if (!fr && tid < 65) lr[tid] = ld<uint4>(a.rec, tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
+     LP_GATE
+ #pragma nounroll
+     for (int t = 0; t < T; ++t) {

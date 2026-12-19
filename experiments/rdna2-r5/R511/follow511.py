@@ -17,7 +17,7 @@ def run(i,m,case,t=0):
     a[a.index('--vram-reserve-mib')+1]=str(m)
     a+=['--greedy','--max-new','320','--tokens-file',str(B/f'prompt_{case}.txt'),'--spec-follow',str(B/f'follow_{case}_320.txt'),'--suffix-draft','0','--adapt-every','0','--deterministic']
     for attempt in range(3):
-        if any(x in subprocess.check_output(['tasklist','/NH']).lower() for x in (b'strata.exe',b'r52.exe',b'r52fast.exe',b'r55.exe',b'r55b.exe',b'r53.exe',b'r511.exe',b'r511w.exe',b'r511a.exe',b'xc2_boot.exe',b'xc2.exe')):sys.exit('another engine running')
+        if any(x in subprocess.check_output(['tasklist','/NH']).lower() for x in (b'strata.exe',b'r52.exe',b'r52fast.exe',b'r55.exe',b'r55b.exe',b'r53.exe',b'r511.exe',b'r511w.exe',b'r512.exe',b'r511a.exe',b'xc2_boot.exe',b'xc2.exe')):sys.exit('another engine running')
         log=D/f'{i}-{case}-{m}-{attempt}.log'
         print(log.name,flush=True)
         with log.open('wb') as out:
@@ -38,7 +38,8 @@ os.environ['R5_FOLLOW']='1'
 p['env'].update(STRATA_DF2_ALLOW_HIP='1',STRATA_R511_GDN='all')
 p['args'][p['args'].index('--expert-cache')+1]='3500'
 p['args'][p['args'].index('auto:16384')]='auto:14000'
-for i,mode in enumerate(['r511a','r511','r511','r511a']):
+modes=['r511w','r512','r512','r511w'] if os.environ.get('R512_ORDER')=='1' else ['r511a','r511','r511','r511a']
+for i,mode in enumerate(modes):
     import time,psutil
     time.sleep(3)
     assert psutil.virtual_memory().available>48*2**30

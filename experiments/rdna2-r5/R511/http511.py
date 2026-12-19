@@ -9,7 +9,7 @@ CLI=os.environ['R5_CLI']
 D=Path(os.environ['R511_OUT'])/time.strftime('serve-%Y%m%d-%H%M%S')
 D.mkdir()
 def engine():
-    return any(x in subprocess.check_output(['tasklist','/NH']).lower() for x in (b'strata.exe',b'r52.exe',b'r52fast.exe',b'r53.exe',b'r55.exe',b'r55b.exe',b'xc2_boot.exe',b'xc2.exe',b'r57.exe',b'r57d.exe',b'r57e.exe',b'r58.exe',b'r58f.exe',b'r59a.exe',b'r59b.exe',b'r59c.exe',b'r59d.exe',b'r511.exe',b'r511a.exe',b'r511w.exe'))
+    return any(x in subprocess.check_output(['tasklist','/NH']).lower() for x in (b'strata.exe',b'r52.exe',b'r52fast.exe',b'r53.exe',b'r55.exe',b'r55b.exe',b'xc2_boot.exe',b'xc2.exe',b'r57.exe',b'r57d.exe',b'r57e.exe',b'r58.exe',b'r58f.exe',b'r59a.exe',b'r59b.exe',b'r59c.exe',b'r59d.exe',b'r511.exe',b'r511a.exe',b'r511w.exe',b'r512.exe'))
 def arm(i,m):
     if engine():sys.exit('another engine')
     p=json.loads(P.read_text(encoding='utf-8-sig'))
@@ -28,7 +28,8 @@ def arm(i,m):
     assert p['args'][p['args'].index('--expert-cache')+1]=='auto'
     p['args']+=['--conversation-cache-mib','18432']
     if mode in 'WRP':
-        p['exe']='F:/strata-r5-lp-build/r511w.exe'
+        ordered=os.environ.get('R512_ORDER')=='1'
+        p['exe']='F:/strata-r5-lp-build/'+('r512.exe' if ordered else 'r511w.exe')
         schedule=''.join('0'+c for c in 'X0BC12468abdfhhfdba86421CB0X')
         p['env'].update(R511_TEST=schedule,STRATA_RT='0',STRATA_RT_CHECK='1',STRATA_DUMP_FIRST_LOGITS=str(D/'logit'))
         if mode=='R':p['env']['STRATA_RT']='1'
@@ -36,7 +37,9 @@ def arm(i,m):
             from paired import plan
             schedule=''.join(m for m,k in plan)
             p['env']['R511_TEST']=schedule
-            del p['env']['STRATA_DUMP_FIRST_LOGITS'],p['env']['STRATA_RT_CHECK']
+            del p['env']['STRATA_DUMP_FIRST_LOGITS']
+            if ordered:p['env']['STRATA_RT']='1'
+            else:del p['env']['STRATA_RT_CHECK']
         p['args'][p['args'].index('auto')]='3500'
     p['env']['PYTHONDONTWRITEBYTECODE']='1'
     with socket.socket() as sock:
