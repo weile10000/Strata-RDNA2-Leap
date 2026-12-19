@@ -1,5 +1,8 @@
 # Strata-RDNA2-Leap (`gfx1030` / RX 6800 XT)
 
+> **Round 5 research branch** · [中文交接与复现 / R5.1–R5.10](experiments/rdna2-r5/README.md)
+> This branch includes the optional parked-prefix protection limit and the Down scheduling fix. GDN precision variants are diagnostic patches only. The historical accuracy claims below apply to the original benchmark scope.
+
 > Unofficial single-card AMD RDNA2 (`gfx1030`) performance fork based on [**Niko1221/Strata**](https://github.com/Niko1221/Strata) (v0.1.73, MIT License).  
 > For official releases, multi-vendor GPU support, documentation, or sponsoring the original author, please visit the [upstream Strata repository](https://github.com/Niko1221/Strata).
 
