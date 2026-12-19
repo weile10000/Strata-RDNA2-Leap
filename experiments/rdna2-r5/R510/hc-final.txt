@@ -1,0 +1,16 @@
+['HC510 T=11 rg=0 hcd=0 hdown=0 f16=1 xf16=0 stride=8192 eps=1e-06 q8=1', 'HC510 T=4 rg=0 hcd=0 hdown=0 f16=1 xf16=0 stride=8192 eps=1e-06 q8=1']
+R Verify vs B max 0 relative 0 count 0
+norm ref vs V max 7.0172821e-06 relative 6.1900532e-08 count 90089
+norm ref vs B FP16 max 0.013878481 relative 0.00020170696 count 90089
+down ref vs V max 0.37045329 relative 0.0013652826 count 2816
+down ref vs B max 0.15286296 relative 0.00030039545 count 2816
+down V vs B max 0.35159683 relative 0.0013987133 count 2816
+V vs Q8 reconstructed max 4.2390661e-05 relative 5.7228383e-08 count 2816
+B vs matmul max 0.12298374 relative 0.00020890811 count 2816
+B vs matmul rounded max 0.0078125 relative 3.832637e-06 count 3
+B vs matmul max 0.12298374 relative 0.00020890811 count 2816
+B vs matmul rounded max 0.0078125 relative 3.832637e-06 count 3
+B vs FP16(norm ref) max 0.0009765625 relative 2.7759743e-06 count 7
+V and B normalized max 0.013885498 relative 0.00020170721 count 90076
+max reference 352.14434342333703
+V exact representation 36 out of 90112

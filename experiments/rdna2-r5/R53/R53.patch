@@ -1,0 +1,114 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -757,6 +757,57 @@
+     swaps.swap(kept);
+     return true;
+ }
++
++// Experimental single-stream DFlash2 width policy for the local gfx1030 build.
++// State is local to one request. No draft IDs, verification or sampling are modified.
++struct R53Policy {
++    int mode = 0;
++    double cost[9] = {0.,8.3,9.5,10.75,12.,13.75,16.3,18.9,21.6};
++    double rate = 0.215, calibration = 1.;
++    unsigned seen = 0, changes = 0, widths[9] = {};
++    R53Policy(){
++        const char* value=std::getenv("STRATA_R53");
++        if(value && value[0]=='1' && value[1]==0) mode=1;
++    }
++    int choose(const strata::spec::WindowRuleIn& w, int baseline) {
++        if(!mode || !w.draft_on || !w.df2_active || w.first_window || !w.dprob ||
++           w.cap<2 || w.cap>8 || w.draft_conf<=0.)return baseline;
++        double chain=1., expected=1., best=0.;
++        int width=1;
++        for(int j=2;j<=w.cap;++j){
++            double q=w.dprob[j-2];
++            if(!(q>=0. && q<=1.))return baseline;
++            chain*=std::clamp(q*(1.-.38*(1.-q))*calibration,0.,1.);
++            expected+=chain;
++            // Equal weight to local throughput and net token gain at the recent request rate.
++            const double score=(expected/cost[j]-1./cost[1])*10.+expected-1.-rate*(cost[j]-cost[1]);
++            if(score>best){width=j;best=score;}
++        }
++        ++widths[width];changes+=width!=baseline;
++        return width;
++    }
++    void update(int t, int accepted, double ms,const float* p){
++        if(!mode || t<1 || t>8 || accepted<0 || accepted>=t || !(ms>0. && ms<100.))return;
++        ++seen;
++        const double bounded=std::clamp(ms,.7*cost[t],1.35*cost[t]);
++        cost[t]+=.045*(bounded-cost[t]);
++        rate+=.045*(std::clamp((1.+accepted)/bounded,.09,.38)-rate);
++        if(t>1 && p){
++            // Positions beyond the first mismatch have no observed outcome.
++            const int k=std::min(t-1,accepted+1);
++            double err=0.;
++            for(int j=0;j<k;++j){
++                const double q=p[j];
++                if(!(q>=0. && q<=1.))return;
++                err+=(j<accepted?1.:0.)-std::clamp(q*(1.-.38*(1.-q))*calibration,0.,1.);
++            }
++            calibration=std::clamp(1.+.96*(calibration-1.)+.018*err/k,.89,1.06);
++        }
++    }
++    ~R53Policy(){
++        if(mode && seen)std::fprintf(stderr,"R53 mode=%d seen=%u changed=%u calibration=%.3f rate=%.3f widths=%u,%u,%u,%u,%u,%u,%u,%u\n",mode,seen,changes,calibration,rate,widths[1],widths[2],widths[3],widths[4],widths[5],widths[6],widths[7],widths[8]);
++    }
++};
+ 
+ struct Options {
+     std::string pack = "pack/full";
+@@ -22025,6 +22076,7 @@
+             const size_t WS = (size_t) std::max(S, merge_T);
+             std::vector<int32_t> drafts(DS, 0), window(WS), outv(WS);
+             std::vector<float> dprob(DS, 0.0f);
++            R53Policy r53;
+             std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
+             // STRATA_SPEC_TRACE=<file> in serve (bench only, off by default): per round "R p T a sfx ms k match | probs | drafts | lookup draft | committed tokens"
+             static std::FILE* const df2_trace = [] { const char* tf = std::getenv("STRATA_SPEC_TRACE"); return tf != nullptr && tf[0] != '\0' ? std::fopen(tf, "a") : nullptr; }();
+@@ -23077,7 +23129,7 @@
+                         wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
+                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
+                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+-                        T = strata::spec::choose_window(wr);
++                        T = r53.choose(wr, strata::spec::choose_window(wr));
+                     }
+                     if (first_window) T = merge_T > 0 ? merge_T : 1;
+                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
+@@ -23564,6 +23616,8 @@
+                 if (gated_proposal && !eos && !initial_round && timed_round)   // after the next draft: its counters too
+                     source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
+                                              std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
++                if (r53.mode && req_df2 && timed_round && !from_sfx && !win_forced && !chain_n && !eos)
++                    r53.update(T,a,std::chrono::duration<double,std::milli>(Clock::now()-round0).count(),dwin_s.data());
+                 if (df2_trace != nullptr && timed_round) {
+                     std::fprintf(df2_trace, "R %lld %d %d %d %.3f %d %d |", (long long) p, T, a, from_sfx ? 1 : 0,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - round0).count(), tr_k, tr_match);
+@@ -25309,7 +25363,8 @@
+         // STRATA_SPEC_COST=1 (A/B arm, bench): the MTP window by expected tokens per ms at this machine's measured row costs
+         // (DraftPolicy::keep_draft, step by step) instead of "draft probability >= --spec-min-p"
+         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();
+-        std::vector<float> dwin((size_t) o.spec, 0.0f);   // the draft probabilities this round's window was chosen from
++        R53Policy r53;
++            std::vector<float> dwin((size_t) o.spec, 0.0f);   // the draft probabilities this round's window was chosen from
+         std::FILE* spec_trace = nullptr;
+         if (const char* tf = std::getenv("STRATA_SPEC_TRACE"); tf != nullptr && tf[0] != '\0') spec_trace = std::fopen(tf, "w");
+         std::vector<double> t_cycle_ms((size_t) o.spec + 1, 0.0);
+@@ -25520,7 +25575,7 @@
+                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
+                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
+                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+-                T = strata::spec::choose_window(wr);
++                T = r53.choose(wr, strata::spec::choose_window(wr));
+             }
+             if (first_window) T = 1;
+             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
+@@ -25725,6 +25780,8 @@
+             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
+             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..
+                 source_policy.defer_cost(std::max<int64_t>(p - a - 2 + T, p + S_mtp), T, round_ms);
++            if (r53.mode && spec_uses_df2 && timed_round && !from_sfx && !chain_n && t_cycle.empty())
++                r53.update(T,a,round_ms,dwin.data());
+             if (spec_trace != nullptr && timed_round) {
+                 std::fprintf(spec_trace, "%d %d %d %.3f", T, a, from_sfx ? 1 : 0, round_ms);
+                 for (int i = 0; i < o.spec - 1; ++i) std::fprintf(spec_trace, " %.4f", (double) dwin[(size_t) i]);

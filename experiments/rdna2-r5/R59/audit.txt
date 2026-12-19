@@ -1,0 +1,12 @@
+serve-20261219-191824\dump0 5 waves 51200 open 584 early 584 xor 0
+80 layers with disagreement 0
+120 layers with disagreement 11
+784 layers with disagreement 18
+0 plan,hs,partial,x,w unequal words 19552 209883 754687 3015264 1245184
+1 plan,hs,partial,x,w unequal words 12064 128129 459776 1835472 794624
+serve-20261219-192052\dump0 10 waves 102400 open 0 early 0 xor 0
+80 layers with disagreement 0
+120 layers with disagreement 0
+784 layers with disagreement 0
+0 plan,hs,partial,x,w unequal words 0 0 0 0 0
+1 plan,hs,partial,x,w unequal words 0 0 0 0 0

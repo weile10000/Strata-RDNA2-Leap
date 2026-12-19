@@ -1,0 +1,192 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -15520,7 +15520,13 @@
+             std::vector<std::pair<uint32_t, int32_t>> old[4];
+             int64_t in = 0, full = 0, windows = 0, audits = 0, bad_audits = 0;
+         } rt;
+-        auto rt_empty = [&](int b, int n) {
++        
++        const auto r52arg=[](const char* key){ const char* v=std::getenv(key);return v?std::clamp(std::atoi(v),0,64):0;};
++        const uint32_t bonus52=r52arg("STRATA_R52_BONUS");
++        const bool trace52=r52arg("STRATA_R52_TRACE")!=0;
++        std::vector<uint32_t> last52,score52,prior55;
++        const uint32_t rank55=r52arg("STRATA_R55_PRIOR");
++            auto rt_empty = [&](int b, int n) {
+             uint32_t* f = ver.rt_free(b);
+             int32_t* rres = ver.rt_res();
+             while (n > 0 && f[0] < 63) {
+@@ -15591,13 +15597,29 @@
+             ++rt.clock;
+             ++rt.windows;
+             const int32_t* plog = ver.rt_pick_log();
++            if(trace52 && plog) {
++                std::fprintf(stderr,"R52 PICK %d",T_win);
++                for(int64_t l=0;l<g.n_layers;++l)
++                    for(int j=0;j<8*T_win;++j) std::fprintf(stderr," %d",plog[l*64+j]&255);
++                std::fprintf(stderr,"\n");
++            }
+             int32_t* rres = ver.rt_res();
+             if (plog != nullptr) {
+                 for (int64_t l = 0; l < g.n_layers; ++l)
+                     for (int i = 0; i < 8 * T_win; ++i) {
+                         const int32_t e = plog[l * 64 + i] & 255;
+                         const int32_t s = host_res[(size_t) (l * g.n_expert + e)];
+-                        if (s >= 0) rt.used[(size_t) s] = rt.clock;
++                        uint32_t priority=rt.clock;
++                        if(bonus52) {
++                            const size_t key=(size_t)(l*g.n_expert+e);
++                            if(last52[key]!=rt.clock){
++                                const uint32_t age=rt.clock-last52[key], old=score52[key];
++                                score52[key]=age>48 ? 0u : std::min(4*bonus52,bonus52+(old>age ? old-age : 0));
++                                last52[key]=rt.clock;
++                            }
++                            priority+=score52[key]+prior55[key];
++                        }
++                        if(s>=0)rt.used[(size_t)s]=priority;
+                     }
+             }
+             for (int b = 0; b < 4; ++b) {
+@@ -15610,9 +15632,10 @@
+                     host_res[i] = (int32_t) s;
+                     rres[i] = (int32_t) s;
+                     rt.who[s] = (int32_t) i;
+-                    rt.used[s] = rt.clock;
+-                }
+-                if (k != 0) {
++                    rt.used[s] = rt.clock+(bonus52 ? score52[i]+prior55[i] : 0u);
++                }
++                if(trace52) std::fprintf(stderr,"R52 BAND %d %u %u\n",b,k,f[0]);
++            if (k != 0) {
+                     rt.in += k;
+                     rt.full += (k == f[0]);
+                     f[0] -= k;
+@@ -15632,7 +15655,8 @@
+             } else {
+                 rt.on = true;
+                 std::memcpy(ver.rt_res(), host_res.data(), host_res.size() * sizeof(int32_t));
+-                rt.used.assign((size_t) xcache.slots(), 0);
++                if(bonus52){ prior55.assign(host_res.size(),0); last52.assign(host_res.size(),0); score52.assign(host_res.size(),0); }
++            rt.used.assign((size_t) xcache.slots(), 0);
+                 rt.who.assign((size_t) xcache.slots(), -1);
+                 rt.sband.assign((size_t) xcache.slots(), 0);
+                 for (int64_t s = 0; s < xcache.slots(); ++s)
+@@ -15641,11 +15665,24 @@
+                     if (host_res[i] >= 0) rt.who[(size_t) host_res[i]] = (int32_t) i;
+                 for (size_t r = 0; r < profile.size() && r < 10240; ++r) {
+                     const int32_t s = host_res[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second];
+-                    if (s >= 0) rt.used[(size_t) s] = (uint32_t) (10240 - r);
++                    if (s >= 0) {
++                        rt.used[(size_t) s] = (uint32_t) (10240 - r);
++                        // The initial profile's rank only influences future accesses.
++                        const size_t count = rt.used.size();
++                        if(bonus52 && rank55 && r<count)
++                            prior55[(size_t)rt.who[(size_t)s]] = (uint32_t)((count-r)*rank55/count);
++                    }
+                 }
+                 const char* e = std::getenv("STRATA_RT_FREE");
+                 const int nf = e != nullptr ? std::max(1, std::min(63, std::atoi(e))) : 0;
+-                rt_empty(0, nf > 0 ? nf : 48);
++                if(trace52) {
++                std::fprintf(stderr,"R52 INIT %u %d",rt.clock,nf);
++                for(size_t j=0;j<rt.who.size();++j) std::fprintf(stderr," %d:%u:%u",rt.who[j],rt.used[j],(unsigned)rt.sband[j]);
++                std::fprintf(stderr,"\n");
++            }
++            if(bonus52 && rank55) std::fprintf(stderr,"R55 prior=%u\n",rank55);
++            if(bonus52) std::fprintf(stderr,"R52 bonus=%u\n",bonus52);
++            rt_empty(0, nf > 0 ? nf : 48);
+                 rt_empty(1, nf > 0 ? nf : 60);
+                 rt_empty(2, nf > 0 ? nf : 60);
+                 rt_empty(3, nf > 0 ? nf : 48);
+@@ -24901,7 +24938,13 @@
+             std::vector<std::pair<uint32_t, int32_t>> old[4];
+             int64_t in = 0, full = 0;
+         } rt;
+-        auto rt_empty = [&](int b, int n) {
++        
++        const auto r52arg=[](const char* key){ const char* v=std::getenv(key);return v?std::clamp(std::atoi(v),0,64):0;};
++        const uint32_t bonus52=r52arg("STRATA_R52_BONUS");
++        const bool trace52=r52arg("STRATA_R52_TRACE")!=0;
++        std::vector<uint32_t> last52,score52,prior55;
++        const uint32_t rank55=r52arg("STRATA_R55_PRIOR");
++            auto rt_empty = [&](int b, int n) {
+             uint32_t* f = ver.rt_free(b);
+             int32_t* rres = ver.rt_res();
+             while (n > 0 && f[0] < 63) {
+@@ -24929,13 +24972,29 @@
+             if (!rt.on) return;
+             ++rt.clock;
+             const int32_t* plog = ver.rt_pick_log();
++            if(trace52 && plog) {
++                std::fprintf(stderr,"R52 PICK %d",T_win);
++                for(int64_t l=0;l<g.n_layers;++l)
++                    for(int j=0;j<8*T_win;++j) std::fprintf(stderr," %d",plog[l*64+j]&255);
++                std::fprintf(stderr,"\n");
++            }
+             int32_t* rres = ver.rt_res();
+             if (plog != nullptr) {
+                 for (int64_t l = 0; l < g.n_layers; ++l)
+                     for (int i = 0; i < 8 * T_win; ++i) {
+                         const int32_t e = plog[l * 64 + i] & 255;
+                         const int32_t s = host_res[(size_t) (l * g.n_expert + e)];
+-                        if (s >= 0) rt.used[(size_t) s] = rt.clock;
++                        uint32_t priority=rt.clock;
++                        if(bonus52) {
++                            const size_t key=(size_t)(l*g.n_expert+e);
++                            if(last52[key]!=rt.clock){
++                                const uint32_t age=rt.clock-last52[key], old=score52[key];
++                                score52[key]=age>48 ? 0u : std::min(4*bonus52,bonus52+(old>age ? old-age : 0));
++                                last52[key]=rt.clock;
++                            }
++                            priority+=score52[key]+prior55[key];
++                        }
++                        if(s>=0)rt.used[(size_t)s]=priority;
+                     }
+             }
+             for (int b = 0; b < 4; ++b) {
+@@ -24948,9 +25007,10 @@
+                     host_res[i] = (int32_t) s;
+                     rres[i] = (int32_t) s;
+                     rt.who[s] = (int32_t) i;
+-                    rt.used[s] = rt.clock;
+-                }
+-                if (k != 0) {
++                    rt.used[s] = rt.clock+(bonus52 ? score52[i]+prior55[i] : 0u);
++                }
++                if(trace52) std::fprintf(stderr,"R52 BAND %d %u %u\n",b,k,f[0]);
++            if (k != 0) {
+                     rt.in += k;
+                     rt.full += (k == f[0]);
+                     f[0] -= k;
+@@ -24963,6 +25023,7 @@
+         if (strata::core::Verifier::read_through() && ver.rt_res() != nullptr && !host_res.empty()) {
+             rt.on = true;
+             std::memcpy(ver.rt_res(), host_res.data(), host_res.size() * sizeof(int32_t));
++            if(bonus52){ prior55.assign(host_res.size(),0); last52.assign(host_res.size(),0); score52.assign(host_res.size(),0); }
+             rt.used.assign((size_t) xcache.slots(), 0);
+             rt.who.assign((size_t) xcache.slots(), -1);
+             rt.sband.assign((size_t) xcache.slots(), 0);
+@@ -24972,10 +25033,23 @@
+                 if (host_res[i] >= 0) rt.who[(size_t) host_res[i]] = (int32_t) i;
+             for (size_t r = 0; r < profile.size() && r < 10240; ++r) {
+                 const int32_t s = host_res[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second];
+-                if (s >= 0) rt.used[(size_t) s] = (uint32_t) (10240 - r);
++                if (s >= 0) {
++                        rt.used[(size_t) s] = (uint32_t) (10240 - r);
++                        // The initial profile's rank only influences future accesses.
++                        const size_t count = rt.used.size();
++                        if(bonus52 && rank55 && r<count)
++                            prior55[(size_t)rt.who[(size_t)s]] = (uint32_t)((count-r)*rank55/count);
++                    }
+             }
+             const char* e = std::getenv("STRATA_RT_FREE");
+             const int nf = e != nullptr ? std::max(1, std::min(63, std::atoi(e))) : 0;
++            if(trace52) {
++                std::fprintf(stderr,"R52 INIT %u %d",rt.clock,nf);
++                for(size_t j=0;j<rt.who.size();++j) std::fprintf(stderr," %d:%u:%u",rt.who[j],rt.used[j],(unsigned)rt.sband[j]);
++                std::fprintf(stderr,"\n");
++            }
++            if(bonus52 && rank55) std::fprintf(stderr,"R55 prior=%u\n",rank55);
++            if(bonus52) std::fprintf(stderr,"R52 bonus=%u\n",bonus52);
+             rt_empty(0, nf > 0 ? nf : 48);
+             rt_empty(1, nf > 0 ? nf : 60);
+             rt_empty(2, nf > 0 ? nf : 60);

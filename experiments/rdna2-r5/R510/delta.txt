@@ -1,0 +1,32 @@
+serve-20261219-194000 3 serve-20261219-194308 3
+token 0 equal
+token 1 equal
+token 2 equal
+token 3 equal
+token 4 equal
+token 5 equal
+token 6 equal
+token 7 equal
+token 8 half 1 diff 2048 max 0.0067611635 relative 0.0030629814
+token 9 half 1 diff 2048 max 0.0024473667 relative 0.0011496955
+token 10 half 1 diff 2048 max 0.0042672753 relative 0.0022880326
+token 11 half 1 diff 2048 max 0.00016856194 relative 7.5928074e-05
+token 12 half 2 diff 2039 max 5.5491924e-05 relative 2.2210397e-05
+token 13 half 2 diff 2042 max 0.0035805702 relative 0.00056937186
+token 14 half 2 diff 1763 max 4.529953e-06 relative 5.159133e-07
+serve-20261219-194000 3 serve-20261219-194426 5
+token 0 half 0 diff 2044 max 0.011308193 relative 0.00050642074
+token 1 half 0 diff 2048 max 0.025499672 relative 0.00083861785
+token 2 half 0 diff 2048 max 0.0049996376 relative 0.00051640533
+token 3 half 0 diff 2048 max 0.018349886 relative 0.002144702
+token 4 half 0 diff 2047 max 0.008497834 relative 0.00079215126
+token 5 half 0 diff 2046 max 0.012462616 relative 0.0005330386
+token 6 half 0 diff 2047 max 0.004843831 relative 0.00017730148
+token 7 half 0 diff 2048 max 0.03787446 relative 0.0019449914
+token 8 half 0 diff 2048 max 0.004808426 relative 0.00059090875
+token 9 half 0 diff 2044 max 0.013342172 relative 0.00096088223
+token 10 half 0 diff 2047 max 0.0120379925 relative 0.001205622
+token 11 half 0 diff 2048 max 0.0094899535 relative 0.0016707723
+token 12 half 0 diff 2047 max 0.007701874 relative 0.000430564
+token 13 half 0 diff 2047 max 0.0120379925 relative 0.001205622
+token 14 half 0 diff 2001 max 0.0058829784 relative 0.00029962655

@@ -1,0 +1,261 @@
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -13,6 +13,7 @@
+ #pragma once
+ extern "C" { __device__ float __ocml_native_exp_f32(float); __device__ float __ocml_native_recip_f32(float); __device__ float __ocml_native_rsqrt_f32(float); }
+ namespace strata::kernels::side::lp2 {
++__device__ float r58_values[40*5*2048];
+ constexpr int PLJ = 40, NP = 32, SHJ = 8, RXJ = 5;    // PLE jobs, steps a layer, jobs of the shared expert's gate / up, jobs that send the activations (beside the router's 33)
+ constexpr u32 SELW = 2051, SELS = 552, PCH = 17, PST = 20;   // cells a query attends to; words of a selection (zeros after it; the last: its count); 128-cell pieces of it, and their stride
+ constexpr int PRJ = 256;                     // LP_PROF: jobs a step keeps
+@@ -536,7 +537,7 @@
+             for (int u = 0; u < U; ++u) v[u] = (wd[u] * d) * (float) dot32(wa[u], wb[u], la, lb); }
+         lev<1, 8>(v, (lane & 1) != 0); lev<2, 8>(v, (lane & 2) != 0); lev<4, 8>(v, (lane & 4) != 0);   // lane b: the gate of dim d0 + b, this stream
+         float m = x * nsig(v[0]); m += dx<8>(m); m += dx<16>(m); m *= 0.25f;
+-        if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
++        if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); if constexpr (T==1) { if ((unsigned)(step>>5)<40 && d0+b<2048) r58_values[((step>>5)*2+h)*2048+d0+b]=m; } mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
+     }
+     lbar();
+     Q81* xq = a.xq[h];
+@@ -598,7 +599,7 @@
+                 for (int u = 0; u < U; ++u) v[u] = fmaf(-dk[u].ga, ms, fmaf((float) dot16(dk[u].wb, lb, 0), dk[u].fb * db, (float) dot16(dk[u].wa, la, 0) * (dk[u].fa * da)));
+                 lev<1, 8>(v, (lane & 1) != 0); lev<2, 8>(v, (lane & 2) != 0); lev<4, 8>(v, (lane & 4) != 0);
+                 float m = x * nsig(v[0]); m += dx<8>(m); m += dx<16>(m); m *= 0.25f;
+-                if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
++                if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); if constexpr (T==1) { if ((unsigned)(step>>5)<40 && d0+b<2048) r58_values[((step>>5)*2+h)*2048+d0+b]=m; } mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
+             }
+             lbar();
+             Q81* xq = a.xq[h];
+@@ -1387,6 +1388,18 @@
+         else if (df == 13u) { for (int u = 0; u < U; ++u) w[u] = get<13>(p, off, sub, u * 704); }
+         else { for (int u = 0; u < U; ++u) w[u] = get<14>(p, off, sub, u * 840); }
+     }
++    if constexpr(T==1) {
++        if(job==0 && (unsigned)(step>>5)<40) {
++            u32* dst=(u32*)(r58_values+(80+(step>>5))*2048);
++            dst[tid]=ld<u32>(a.logits,tid*4);
++            if(tid<8){dst[256+tid]=ld<u32>(a.w,tid*4);}
++            if(tid==0)dst[264]=ld<u32>(a.sg,0);
++            if(tid<32)dst[265+tid]=ld<u32>(a.rec,tid*4);
++            if(tid<144)dst[300+tid]=ld<u32>(a.hqs,tid*4);
++            for(int q=tid;q<1152;q+=256)dst[444+q]=ld<u32>(a.hq,q*4);
++            for(int q=tid;q<576;q+=256)if(q<448)dst[1596+q]=ld<u32>(a.xq[1],q*4);
++        }
++    }
+     if (tid < 65) lr[tid] = ld<uint4>(a.rec, tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
+     LP_GATE
+ #pragma nounroll
+@@ -1399,6 +1412,7 @@
+             for (int u = 0; u < U; ++u) v[u] = (float) dot32(s[u].a, s[u].b, xa, xb) * (hf(s[u].h.x) * d); }
+         ac[t] = t4s16(v, lane); }
+     lbar();
++    if constexpr(T==1) { if(wr && (unsigned)(step>>5)<40) r58_values[(120+(step>>5))*2048+job*64+dim]=ac[0]; }
+     if (E) {
+         if (df == 12u) dn_walk<12, U>(ac, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
+         else if (df == 13u) dn_walk<13, U>(ac, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
+@@ -1407,6 +1421,7 @@
+ #pragma nounroll
+     for (int t = 0; t < T; ++t) { const float y = ac[t]; if (wr) lds[t * 64 + dim] = y; }
+     lbar();
++    if constexpr(T==1) { if(tid<64 && (unsigned)(step>>5)<40) r58_values[(160+(step>>5))*2048+job*64+tid]=lds[tid]; }
+ #pragma nounroll
+     for (u32 i = tid; i < 64 * T; i += 256) st(a.acc, ((i >> 6) * 2048 + job * 64 + (i & 63)) * 4, lds[i]);
+     return -1;
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -881,3 +881,9 @@
+ #endif
+ 
+ }  // namespace strata::kernels
++
++extern "C" int r58_rows(float* buf, int read) {
++    constexpr size_t n=40*5*2048*sizeof(float);
++    if (read) return (int)hipMemcpyFromSymbol(buf,HIP_SYMBOL(strata::kernels::side::lp2::r58_values),n,0,hipMemcpyDeviceToHost);
++    return (int)hipMemcpyToSymbol(HIP_SYMBOL(strata::kernels::side::lp2::r58_values),buf,n,0,hipMemcpyHostToDevice);
++}
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,4 @@
++extern "C" int r58_rows(float*,int);
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+@@ -20443,6 +20444,117 @@
+                     return 1;
+                 }
+             }
++            auto edge57=[&](const char* name, int64_t L)->int{
++                if(!std::getenv("STRATA_R57_EDGE"))return 0;
++                std::fprintf(stderr,"R57 phase=%s ",name);
++                // DEBUG: a fingerprint of every part of the session over the positions it holds ([0, L)), and
++                // separately of what lies past them in the last KV page (stale cells, fine unless something reads them)
++                if (cudaDeviceSynchronize() != cudaSuccess) {
++                    std::printf("ERR synchronizing state fingerprint\n");
++                    return 1;
++                }
++                
++                const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
++                bool hash_ok = true;
++                std::array<uint8_t, 65536> hash_buffer;
++                auto hash_dev = [&](const void* p, size_t bytes, uint64_t h) {
++                    for (size_t offset = 0; hash_ok && offset < bytes;) {
++                        const size_t n = std::min(hash_buffer.size(), bytes - offset);
++                        // VRAM or a streamed host copy, with fixed diagnostic workspace.
++                        if (cudaMemcpy(hash_buffer.data(), static_cast<const uint8_t*>(p) + offset, n, cudaMemcpyDefault) != cudaSuccess) {
++                            hash_ok = false;
++                            break;
++                        }
++                        h = fnv1a(hash_buffer.data(), n, h);
++                        offset += n;
++                    }
++                    return h;
++                };
++                // the cells [c0, c1) of one int8 K or V pool ([page][kv_head][page_size][head_dim]), bytes per value `w`
++                auto hash_cells = [&](const void* pool, int64_t per_cell, int64_t c0, int64_t c1, uint64_t h) {
++                    const int64_t ps = qs.page_size;
++                    for (int64_t pg = c0 / ps; pg * ps < c1; ++pg)
++                        for (int64_t hd = 0; hd < qs.n_head_kv; ++hd) {
++                            const int64_t a = std::max(c0, pg * ps) - pg * ps, e = std::min(c1, (pg + 1) * ps) - pg * ps;
++                            const size_t off = (size_t) (((pg * qs.n_head_kv + hd) * ps + a) * per_cell);
++                            h = hash_dev((const uint8_t*) pool + off, (size_t) ((e - a) * per_cell), h);
++                        }
++                    return h;
++                };
++                const ConvStateSizes z = conv_state_sizes(g, ss);
++                uint64_t h_gdn = hash_dev(ss.gdn_state, z.gdn, 1469598103934665603ull);
++                if (std::getenv("STRATA_STATE_HASH_GDN") != nullptr && ss.gdn_alloc > 0) {   // per GDN layer: which one differs first
++                    const size_t per = z.gdn / (size_t) ss.gdn_alloc;
++                    std::string s;
++                    char b[8];
++                    for (int64_t i = 0; i < ss.gdn_alloc; ++i) {
++                        std::snprintf(b, sizeof(b), "%04llx ", (unsigned long long) (hash_dev((const uint8_t*) ss.gdn_state + i * per, per, 1469598103934665603ull) & 0xffff));
++                        s += b;
++                    }
++                    std::fprintf(stderr, "strata serve: STATE_HASH_GDN %s\n", s.c_str());
++                }
++                uint64_t h_ple = hash_dev(ss.ple_hist, ss.ple_hist ? z.ple : 0, 1469598103934665603ull);
++                uint64_t h_tail = 1469598103934665603ull, h_pool = h_tail, h_kv = h_tail, h_stale = h_tail;
++                // pooled= keeps its 0.1.29 meaning: the completed rows [0, L / idx_block) only.  pooled_full= adds the
++                // spare row at L / idx_block (the `dead` key the next block completion overwrites), which a
++                // conversation restore writes back; dead= is the spare key itself
++                uint64_t h_dead = h_tail, h_pool_full = h_tail;
++                const int64_t kvb = qs.head_dim, scb = (qs.head_dim / 64) * 2;
++                // a state's K/V arrays and their bytes per (cell, head) row: the host copy when it has one
++                auto kv_arrays = [&](const strata::core::QsaState& st) {
++                    const bool h = st.kv_mode != 0;
++                    std::vector<std::pair<const void*, int64_t>> a;
++                    if (st.kv_q4) {
++                        const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
++                        a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
++                    } else if (st.kv_hybrid) {
++                        const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
++                        a = {{h ? st.host.k_q : st.k_q, kvb}, {h ? st.host.v_q4 : st.v_q4, q4b},
++                             {h ? st.host.k_scale : st.k_scale, scb}};
++                    } else if (st.kv_int8) {
++                        a = {{h ? st.host.k_q : st.k_q, kvb}, {h ? st.host.v_q : st.v_q, kvb},
++                             {h ? st.host.k_scale : st.k_scale, scb}, {h ? st.host.v_scale : st.v_scale, scb}};
++                    } else {
++                        a = {{h ? st.host.k_pool : st.k_pool, qs.head_dim * 2},
++                             {h ? st.host.v_pool : st.v_pool, qs.head_dim * 2}};
++                    }
++                    return a;
++                };
++                const int64_t end_cell = std::min<int64_t>(((L + qs.page_size - 1) / qs.page_size) * qs.page_size,
++                                                           ss.max_cells);   // = the primary state's max_cells
++                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {   // this session's owned QSA ordinals only
++                    const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
++                    h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
++                    h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
++                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
++                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
++                                           h_pool_full);
++                    // KV streaming: the host copy is the identity layout and holds every cell
++                    for (const auto& [pool, w] : kv_arrays(st)) {
++                        h_kv = hash_cells(pool, w, 0, L, h_kv);
++                        h_stale = hash_cells(pool, w, L, end_cell, h_stale);
++                    }
++                }
++                uint64_t h_mtp = 1469598103934665603ull;
++                if (use_mtp) {
++                    const strata::core::QsaState& ms = mtp.kv_state();
++                    const int64_t mL = std::min<int64_t>(L, ms.max_cells);
++                    for (const auto& [pool, w] : kv_arrays(ms))
++                        if (pool != nullptr) h_mtp = hash_cells(pool, w, 0, mL, h_mtp);
++                }
++                if (!hash_ok) {
++                    std::printf("ERR reading state fingerprint\n");
++                    return 1;
++                }
++                std::fprintf(stderr, "strata serve: R57_EDGE L=%lld gdn=%016llx ple=%016llx tail=%016llx pooled=%016llx "
++                                     "kv=%016llx mtp=%016llx stale=%016llx dead=%016llx pooled_full=%016llx ple_prev=%d,%d\n", (long long) L,
++                             (unsigned long long) h_gdn, (unsigned long long) h_ple, (unsigned long long) h_tail,
++                             (unsigned long long) h_pool, (unsigned long long) h_kv, (unsigned long long) h_mtp,
++                             (unsigned long long) h_stale, (unsigned long long) h_dead,
++                             (unsigned long long) h_pool_full, ss.ple_prev[0], ss.ple_prev[1]);
++
++                return 0;
++            };
+             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+             if (resume == 0) {
+                 strata::core::session_zero(ss, g, nullptr, main_cs);
+@@ -20490,6 +20602,7 @@
+                     std::printf("ERR restoring a conversation checkpoint failed\n");
+                     return 1;
+                 }
++                if (!reread && edge57("restore",resume)) return 1;
+                 if (lent && lent_slot == admit_slot) {
+                     // the slot this request continues in drops its checkpoints at the admission: this one moves back
+                     // into the chain (and on into the slot then: moved_in)
+@@ -21987,6 +22100,7 @@
+                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
+                                          "above); the request goes on without it\n", (long long) to);
+                 }
++                if (to == pin_at && edge57("saved",to)) return 1;
+                 if (to == pin_at && !pin_checkpoint(pin_at))
+                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                 if (trace && to == message_at)
+@@ -21999,6 +22113,7 @@
+             }
+             if (mtp_room_open && room_close("prompt done") != 0) return 1;
+             if (head_restore() != 0) return 1;
++                if (edge57("pre",n-1)) return 1;
+             tr("prompt done (slots refilled)");
+             if (il_parts > 0)
+                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
+@@ -23177,6 +23292,21 @@
+                                                     : drafts[(size_t) i - 1];
+                 for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
++                const char* out58=std::getenv("STRATA_R58_ROWS");
++                std::vector<float> rows58;
++                if (out58 && first_window && T==1) {
++                    rows58.resize(40*5*2048);
++                    std::memset(rows58.data(),255,rows58.size()*4);
++                    if(r58_rows(rows58.data(),0)) {std::fprintf(stderr,"r58 reset failed\n");return 1;}
++                }
++                if (std::getenv("STRATA_R57_EDGE")) {
++                    auto hash57=[](const int32_t* data,size_t count){
++                        return (unsigned long long)fnv1a((const uint8_t*)data,count*sizeof(int32_t),1469598103934665603ull);
++                    };
++                    std::fprintf(stderr,"R57_WINDOW first=%d p=%lld T=%d in=%016llx host=%016llx rt=%016llx\n",
++                      int(first_window),(long long)p,T,hash57(window.data(),T),hash57(host_res.data(),host_res.size()),
++                      strata::core::Verifier::read_through() && ver.rt_res()?hash57(ver.rt_res(),host_res.size()):0ull);
++                }
+                 drive.d.layers = 0;
+                 drive.d.experts = 0;
+                 drive.d.failed = false;
+@@ -23368,6 +23498,14 @@
+                 // Diagnostics (as in generate): STRATA_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
+                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
+                 if (first_window) {
++                    if(!rows58.empty()){
++                        static int seq58=0;
++                        if (cudaDeviceSynchronize()!=cudaSuccess || r58_rows(rows58.data(),1)) return 1;
++                        auto name58=std::string(out58)+"."+std::to_string(seq58++);
++                        auto* f58=std::fopen(name58.c_str(),"wb");
++                        if(!f58 || std::fwrite(rows58.data(),4,rows58.size(),f58)!=rows58.size())return 1;
++                        std::fclose(f58);
++                    }
+                     static const char* fl = std::getenv("STRATA_DUMP_FIRST_LOGITS");
+                     static int fl_n = 0;
+                     if (fl != nullptr) {

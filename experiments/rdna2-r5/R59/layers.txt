@@ -1,0 +1,36 @@
+..\R58\serve-20261219-150750\dump0
+0 2 logits 248320 3.8676577 L 3 mixed/shared/plan [np.int64(0), np.int64(0), np.int64(0)] acc 64 [1984] [2047] 0.011606755
+0 4 logits 248320 2.7863555 L 11 mixed/shared/plan [np.int64(0), np.int64(48), np.int64(0)] acc 64 [320] [383] 0.064913385
+1 3 logits 248320 2.8699436 L 7 mixed/shared/plan [np.int64(0), np.int64(0), np.int64(0)] acc 64 [896] [959] 0.04806083
+2 4 logits 248320 3.2437491 L 3 mixed/shared/plan [np.int64(0), np.int64(0), np.int64(0)] acc 64 [1984] [2047] 0.011606755
+serve-20261219-191635\dump0
+0 2 logits 248320 4.0677757 L 3 mixed/shared/plan [np.int64(0), np.int64(64), np.int64(0)] acc 64 [1216] [1279] 0.015054651
+0 4 logits 248320 4.506595 L 3 mixed/shared/plan [np.int64(0), np.int64(128), np.int64(0)] acc 128 [896] [1279] 0.024212668
+1 3 logits 248320 2.3942976 L 7 mixed/shared/plan [np.int64(0), np.int64(64), np.int64(0)] acc 64 [256] [319] 0.041039355
+2 4 logits 248320 3.1317463 L 3 mixed/shared/plan [np.int64(0), np.int64(64), np.int64(0)] acc 64 [896] [959] 0.024212668
+serve-20261219-191824\dump0
+0 2 logits 248320 2.1215768 L 23 mixed/shared/plan [np.int64(0), np.int64(64), np.int64(0)] acc 64 [128] [191] 0.41535097
+0 4 logits 248320 2.926117 L 9 mixed/shared/plan [np.int64(0), np.int64(64), np.int64(0)] acc 64 [448] [511] 0.025589779
+1 3 logits 248320 2.759638 L 11 mixed/shared/plan [np.int64(0), np.int64(0), np.int64(0)] acc 128 [192] [575] 0.087636665
+2 4 logits 248320 3.12314 L 9 mixed/shared/plan [np.int64(0), np.int64(64), np.int64(0)] acc 64 [448] [511] 0.025589779
+serve-20261219-192052\dump0
+0 2 logits 0 0.0 equal
+0 4 logits 0 0.0 equal
+0 6 logits 0 0.0 equal
+0 8 logits 0 0.0 equal
+1 3 logits 0 0.0 equal
+1 5 logits 0 0.0 equal
+1 7 logits 0 0.0 equal
+1 9 logits 0 0.0 equal
+2 4 logits 0 0.0 equal
+2 6 logits 0 0.0 equal
+2 8 logits 0 0.0 equal
+3 5 logits 0 0.0 equal
+3 7 logits 0 0.0 equal
+3 9 logits 0 0.0 equal
+4 6 logits 0 0.0 equal
+4 8 logits 0 0.0 equal
+5 7 logits 0 0.0 equal
+5 9 logits 0 0.0 equal
+6 8 logits 0 0.0 equal
+7 9 logits 0 0.0 equal

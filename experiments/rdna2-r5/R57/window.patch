@@ -1,0 +1,159 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -20443,6 +20443,117 @@
+                     return 1;
+                 }
+             }
++            auto edge57=[&](const char* name, int64_t L)->int{
++                if(!std::getenv("STRATA_R57_EDGE"))return 0;
++                std::fprintf(stderr,"R57 phase=%s ",name);
++                // DEBUG: a fingerprint of every part of the session over the positions it holds ([0, L)), and
++                // separately of what lies past them in the last KV page (stale cells, fine unless something reads them)
++                if (cudaDeviceSynchronize() != cudaSuccess) {
++                    std::printf("ERR synchronizing state fingerprint\n");
++                    return 1;
++                }
++                
++                const strata::kernels::QsaShapes qs = strata::core::qsa_shapes(g);
++                bool hash_ok = true;
++                std::array<uint8_t, 65536> hash_buffer;
++                auto hash_dev = [&](const void* p, size_t bytes, uint64_t h) {
++                    for (size_t offset = 0; hash_ok && offset < bytes;) {
++                        const size_t n = std::min(hash_buffer.size(), bytes - offset);
++                        // VRAM or a streamed host copy, with fixed diagnostic workspace.
++                        if (cudaMemcpy(hash_buffer.data(), static_cast<const uint8_t*>(p) + offset, n, cudaMemcpyDefault) != cudaSuccess) {
++                            hash_ok = false;
++                            break;
++                        }
++                        h = fnv1a(hash_buffer.data(), n, h);
++                        offset += n;
++                    }
++                    return h;
++                };
++                // the cells [c0, c1) of one int8 K or V pool ([page][kv_head][page_size][head_dim]), bytes per value `w`
++                auto hash_cells = [&](const void* pool, int64_t per_cell, int64_t c0, int64_t c1, uint64_t h) {
++                    const int64_t ps = qs.page_size;
++                    for (int64_t pg = c0 / ps; pg * ps < c1; ++pg)
++                        for (int64_t hd = 0; hd < qs.n_head_kv; ++hd) {
++                            const int64_t a = std::max(c0, pg * ps) - pg * ps, e = std::min(c1, (pg + 1) * ps) - pg * ps;
++                            const size_t off = (size_t) (((pg * qs.n_head_kv + hd) * ps + a) * per_cell);
++                            h = hash_dev((const uint8_t*) pool + off, (size_t) ((e - a) * per_cell), h);
++                        }
++                    return h;
++                };
++                const ConvStateSizes z = conv_state_sizes(g, ss);
++                uint64_t h_gdn = hash_dev(ss.gdn_state, z.gdn, 1469598103934665603ull);
++                if (std::getenv("STRATA_STATE_HASH_GDN") != nullptr && ss.gdn_alloc > 0) {   // per GDN layer: which one differs first
++                    const size_t per = z.gdn / (size_t) ss.gdn_alloc;
++                    std::string s;
++                    char b[8];
++                    for (int64_t i = 0; i < ss.gdn_alloc; ++i) {
++                        std::snprintf(b, sizeof(b), "%04llx ", (unsigned long long) (hash_dev((const uint8_t*) ss.gdn_state + i * per, per, 1469598103934665603ull) & 0xffff));
++                        s += b;
++                    }
++                    std::fprintf(stderr, "strata serve: STATE_HASH_GDN %s\n", s.c_str());
++                }
++                uint64_t h_ple = hash_dev(ss.ple_hist, ss.ple_hist ? z.ple : 0, 1469598103934665603ull);
++                uint64_t h_tail = 1469598103934665603ull, h_pool = h_tail, h_kv = h_tail, h_stale = h_tail;
++                // pooled= keeps its 0.1.29 meaning: the completed rows [0, L / idx_block) only.  pooled_full= adds the
++                // spare row at L / idx_block (the `dead` key the next block completion overwrites), which a
++                // conversation restore writes back; dead= is the spare key itself
++                uint64_t h_dead = h_tail, h_pool_full = h_tail;
++                const int64_t kvb = qs.head_dim, scb = (qs.head_dim / 64) * 2;
++                // a state's K/V arrays and their bytes per (cell, head) row: the host copy when it has one
++                auto kv_arrays = [&](const strata::core::QsaState& st) {
++                    const bool h = st.kv_mode != 0;
++                    std::vector<std::pair<const void*, int64_t>> a;
++                    if (st.kv_q4) {
++                        const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
++                        a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
++                    } else if (st.kv_hybrid) {
++                        const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
++                        a = {{h ? st.host.k_q : st.k_q, kvb}, {h ? st.host.v_q4 : st.v_q4, q4b},
++                             {h ? st.host.k_scale : st.k_scale, scb}};
++                    } else if (st.kv_int8) {
++                        a = {{h ? st.host.k_q : st.k_q, kvb}, {h ? st.host.v_q : st.v_q, kvb},
++                             {h ? st.host.k_scale : st.k_scale, scb}, {h ? st.host.v_scale : st.v_scale, scb}};
++                    } else {
++                        a = {{h ? st.host.k_pool : st.k_pool, qs.head_dim * 2},
++                             {h ? st.host.v_pool : st.v_pool, qs.head_dim * 2}};
++                    }
++                    return a;
++                };
++                const int64_t end_cell = std::min<int64_t>(((L + qs.page_size - 1) / qs.page_size) * qs.page_size,
++                                                           ss.max_cells);   // = the primary state's max_cells
++                for (int64_t j = 0; j < ss.qsa_alloc; ++j) {   // this session's owned QSA ordinals only
++                    const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
++                    h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
++                    h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
++                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
++                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
++                                           h_pool_full);
++                    // KV streaming: the host copy is the identity layout and holds every cell
++                    for (const auto& [pool, w] : kv_arrays(st)) {
++                        h_kv = hash_cells(pool, w, 0, L, h_kv);
++                        h_stale = hash_cells(pool, w, L, end_cell, h_stale);
++                    }
++                }
++                uint64_t h_mtp = 1469598103934665603ull;
++                if (use_mtp) {
++                    const strata::core::QsaState& ms = mtp.kv_state();
++                    const int64_t mL = std::min<int64_t>(L, ms.max_cells);
++                    for (const auto& [pool, w] : kv_arrays(ms))
++                        if (pool != nullptr) h_mtp = hash_cells(pool, w, 0, mL, h_mtp);
++                }
++                if (!hash_ok) {
++                    std::printf("ERR reading state fingerprint\n");
++                    return 1;
++                }
++                std::fprintf(stderr, "strata serve: R57_EDGE L=%lld gdn=%016llx ple=%016llx tail=%016llx pooled=%016llx "
++                                     "kv=%016llx mtp=%016llx stale=%016llx dead=%016llx pooled_full=%016llx ple_prev=%d,%d\n", (long long) L,
++                             (unsigned long long) h_gdn, (unsigned long long) h_ple, (unsigned long long) h_tail,
++                             (unsigned long long) h_pool, (unsigned long long) h_kv, (unsigned long long) h_mtp,
++                             (unsigned long long) h_stale, (unsigned long long) h_dead,
++                             (unsigned long long) h_pool_full, ss.ple_prev[0], ss.ple_prev[1]);
++
++                return 0;
++            };
+             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+             if (resume == 0) {
+                 strata::core::session_zero(ss, g, nullptr, main_cs);
+@@ -20490,6 +20601,7 @@
+                     std::printf("ERR restoring a conversation checkpoint failed\n");
+                     return 1;
+                 }
++                if (!reread && edge57("restore",resume)) return 1;
+                 if (lent && lent_slot == admit_slot) {
+                     // the slot this request continues in drops its checkpoints at the admission: this one moves back
+                     // into the chain (and on into the slot then: moved_in)
+@@ -21987,6 +22099,7 @@
+                     std::fprintf(stderr, "strata serve: checkpoint at %lld skipped: its state could not be copied out (see "
+                                          "above); the request goes on without it\n", (long long) to);
+                 }
++                if (to == pin_at && edge57("saved",to)) return 1;
+                 if (to == pin_at && !pin_checkpoint(pin_at))
+                     std::fprintf(stderr, "strata serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
+                 if (trace && to == message_at)
+@@ -21999,6 +22112,7 @@
+             }
+             if (mtp_room_open && room_close("prompt done") != 0) return 1;
+             if (head_restore() != 0) return 1;
++                if (edge57("pre",n-1)) return 1;
+             tr("prompt done (slots refilled)");
+             if (il_parts > 0)
+                 std::fprintf(stderr, "strata batch: the prompt was read in %lld parts, the slots decoding %.0f ms between "
+@@ -23177,6 +23291,14 @@
+                                                     : drafts[(size_t) i - 1];
+                 for (int i = 0; i < chain_n; ++i) window[(size_t) (T_mtp + i)] = cbuf[(size_t) i];
+                 if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
++                if (std::getenv("STRATA_R57_EDGE")) {
++                    auto hash57=[](const int32_t* data,size_t count){
++                        return (unsigned long long)fnv1a((const uint8_t*)data,count*sizeof(int32_t),1469598103934665603ull);
++                    };
++                    std::fprintf(stderr,"R57_WINDOW first=%d p=%lld T=%d in=%016llx host=%016llx rt=%016llx\n",
++                      int(first_window),(long long)p,T,hash57(window.data(),T),hash57(host_res.data(),host_res.size()),
++                      strata::core::Verifier::read_through() && ver.rt_res()?hash57(ver.rt_res(),host_res.size()):0ull);
++                }
+                 drive.d.layers = 0;
+                 drive.d.experts = 0;
+                 drive.d.failed = false;

@@ -1,0 +1,229 @@
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -13,6 +13,8 @@
+ #pragma once
+ extern "C" { __device__ float __ocml_native_exp_f32(float); __device__ float __ocml_native_recip_f32(float); __device__ float __ocml_native_rsqrt_f32(float); }
+ namespace strata::kernels::side::lp2 {
++__device__ int precision510;
++__device__ float tap510[(80*8*2048+8*16896)];
+ constexpr int PLJ = 40, NP = 32, SHJ = 8, RXJ = 5;    // PLE jobs, steps a layer, jobs of the shared expert's gate / up, jobs that send the activations (beside the router's 33)
+ constexpr u32 SELW = 2051, SELS = 552, PCH = 17, PST = 20;   // cells a query attends to; words of a selection (zeros after it; the last: its count); 128-cell pieces of it, and their stride
+ constexpr int PRJ = 256;                     // LP_PROF: jobs a step keeps
+@@ -254,7 +256,11 @@
+             for (;;) {
+                 const uint4 v = sld4(ctl + (own ? st_ : q)); const int m = v.z ? (int) v.z : Jst<T>(q & 31, r.ng), n = p == P_BELL ? 33 : up ? 32 : m;
+                 if (own) { if (v.z) break; if (spin > 100u && !(s & CREW)) { const uint4 rt = sld4(ctl + q - 1); if ((int) rt.x < 33 + RXJ) { if ((int) sld4(ctl + q - 2).y >= 32) { dec = q - 1; break; } } else if ((int) rt.y >= 33 && (int) sld4(ctl + q).x < 2) { dec = q; break; } } }
+-                else if (n != 255) { const int y = (int) (up ? v.y & 63u : v.y); if (y >= n) break; if (far && n > nr && y + nr >= n) { far = false; if (tid == 0) *(volatile int*) (sd + 4) = 1; } if (spin > 100u && !(s & CREW) && (int) v.x < m && (p != P_BELL || (int) sld4(ctl + q - 1).y >= 32)) { dec = q; break; } }   // (a bell job waits here before the router's phase is open)
++                else if (n != 255) { const int y = (int) (up ? v.y & 63u : v.y); if (y >= n) break; if (far && n > nr && y + nr >= n) { far = false; if (tid == 0) *(volatile int*) (sd + 4) = 1; } if (spin > 100u && !(s & CREW) && (int) v.x < m && (p != P_BELL || (int) sld4(ctl + q - 1).y >= 32)) { // A stolen Down row runs OPEN. Helper rows can reach N0/CB before GU completes.
++                    if ((q & 31) == P_DN) {
++                        const uint4 gu = sld4(ctl + q - (P_DN - P_GU));
++                        if (gu.z && gu.y >= gu.z) { dec = q; break; }
++                    } else { dec = q; break; } } }   // (a bell job waits here before the router's phase is open)
+                 if (spin == 0u && far && tid == 0) *(volatile int*) (sd + 4) = 2;   // not there yet
+                 if (__builtin_expect((++spin & 1023u) == 0u, 0) && over(r)) { if (tid == 0) off(r, 0x1000u + st_); dec = -2; break; }
+             }
+@@ -332,7 +338,7 @@
+     lbar();
+ }
+ // ---- the pending write, the per-stream norm, the q8 image of the normed streams: one job a (token, stream)
+-template <int T> __device__ __forceinline__ void norm_body(KA& a, int commit, int h, int job, int tid, int lane, int wave, float* lds, const float4* g) {
++template <int T> __device__ __forceinline__ void norm_body(KA& a, int commit, int h, int job, int tid, int lane, int wave, float* lds, const float4* g, bool first510) {
+     const u32 t = job >> 2, s = job & 3, wo = s * 8192 + tid * 16; float4 r[2];
+     if (T == 1 && h && commit && !a.qsa) { float *hi = a.hist; const float* qk = a.qkv;  // a kept token's conv history moves here, after every recurrence job has read it
+ #pragma nounroll
+@@ -357,7 +363,7 @@
+ #pragma unroll
+     for (int k = 0; k < 2; ++k) {
+         const float4 x = make_float4(r[k].x * rs * g[k].x, r[k].y * rs * g[k].y, r[k].z * rs * g[k].z, r[k].w * rs * g[k].w); const u32 i = o + 4096 * k;
+-        st(xn, i, x); const float m = wmax8(amax4(x)), xd = m * (1.0f / 127.0f); const u32 c = q4(x, inv127(m)); st(xnq, i >> 2, c); if ((lane & 7) == 0) st(xnd, i >> 5, xd);
++        if(first510){float* dst=tap510+80*8*2048;st(dst,i,r[k]);st(dst+8*8192,i,x);} st(xn, i, x); const float m = wmax8(amax4(x)), xd = m * (1.0f / 127.0f); const u32 c = q4(x, inv127(m)); st(xnq, i >> 2, c); if ((lane & 7) == 0) st(xnd, i >> 5, xd);
+         if constexpr (KF(LP_FH)) { const float sm = wsum8((float) dot4((int) c, 0x01010101, 0)) * xd; if ((lane & 7) == 0) st(xnd, (i >> 5) + XS, sm); } }
+ }
+ // ---- the n-gram block: R += gate * value + silu(conv over the normed gated rows 9, 6 and 3 positions back and this one), one job a (token, stream).  The gate is the (normed) key's dot product with the (normed) stream.
+@@ -403,7 +409,7 @@
+ LP_FN int hc_norm(LP_SIG) {
+     LP_PRO const int h = p == P_N1, job = job0, commit = run.commit; const u32 wo = (job & 3) * 8192 + tid * 16; const float* wn = a.hc[h].norm;
+     if (!h && a.pcw) { const int g_ = rfl(ple_mix<T>(LP_ARG)); if (g_ != -1) return g_; } else LP_GATE
+-    const float4 g[2] = {ld<float4>(wn, wo), ld<float4>(wn, wo + 4096)}; norm_body<T>(a, commit, h, job, tid, lane, wave, lds, g);
++    const float4 g[2] = {ld<float4>(wn, wo), ld<float4>(wn, wo + 4096)}; norm_body<T>(a, commit, h, job, tid, lane, wave, lds, g, step==P_N0);
+     return -1;
+ }
+ // ---- down: 8 rows of 8192 a job, one wave a 1024-column slab, the rows in registers, the tokens in a loop
+@@ -440,6 +446,20 @@
+         float v[U];
+ #pragma unroll
+         for (int u = 0; u < U; ++u) v[u] = (wd[u] * da) * (float) dot32(wa[u], wb[u], xa, xb);
++        if(step==P_D0 && precision510){
++            float q[U]={};
++#pragma nounroll
++            for(int i=0;i<32;++i){
++                float x=ld<float>(a.xn,(t*8192+col+i)*4);
++#pragma unroll
++                for(int u=0;u<U;++u){
++                    const int wi=(int)ld<int8_t>(dw,wo+u*8192+i);
++                    q[u]=fmaf(x,(float)wi,q[u]);
++                }
++            }
++#pragma unroll
++            for(int u=0;u<U;++u)v[u]=wd[u]*q[u];
++        }
+         const float r = tsum<U>(v, lane); if (lane < U) lds[t * 64 + lane * 8 + wave] = r;
+         xa = na; xb = nb; da = nd;
+     } }
+@@ -447,7 +467,7 @@
+     if (tid < 8 * T) { float s = 0.f;
+ #pragma unroll
+         for (int k = 0; k < 8; ++k) s += lds[tid * 8 + k];
+-        st(a.lo, ((tid >> 3) * 256 + row0 + (tid & 7)) * 4, nsilu(s * 0.25f)); }
++        if(step==P_D0)tap510[80*8*2048+16*8192+(tid>>3)*256+row0+(tid&7)]=s; st(a.lo, ((tid >> 3) * 256 + row0 + (tid & 7)) * 4, nsilu(s * 0.25f)); }
+     return -1;
+ }
+ // ---- a bf16 inject row of 8192 a job, beside the down rows
+@@ -536,7 +556,7 @@
+             for (int u = 0; u < U; ++u) v[u] = (wd[u] * d) * (float) dot32(wa[u], wb[u], la, lb); }
+         lev<1, 8>(v, (lane & 1) != 0); lev<2, 8>(v, (lane & 2) != 0); lev<4, 8>(v, (lane & 4) != 0);   // lane b: the gate of dim d0 + b, this stream
+         float m = x * nsig(v[0]); m += dx<8>(m); m += dx<16>(m); m *= 0.25f;
+-        if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
++        if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); if((unsigned)(step>>5)<40 && d0+b<2048)tap510[(((step>>5)*2+h)*8+t)*2048+d0+b]=m; mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
+     }
+     lbar();
+     Q81* xq = a.xq[h];
+@@ -556,7 +576,7 @@
+ #pragma unroll
+             for (int u = 0; u < U; ++u) d[u] = dec<F>(r[u], sub, k); }
+         if (T > 2 && 8 + job < 4 * T) { const int nj = 8 + job; const u32 wo = (nj & 3) * 8192 + tid * 16; const float* wn = a.hc[h].norm;
+-            LP_GATE const float4 g[2] = {ld<float4>(wn, wo), ld<float4>(wn, wo + 4096)}; norm_body<T>(a, run.commit, h, nj, tid, lane, wave, lds, g); tell(run, step, nj, tid, lds_); ready(run, step, ~0u, 4 * T, tid, lds_);
++            LP_GATE const float4 g[2] = {ld<float4>(wn, wo), ld<float4>(wn, wo + 4096)}; norm_body<T>(a, run.commit, h, nj, tid, lane, wave, lds, g, step==P_N0); tell(run, step, nj, tid, lds_); ready(run, step, ~0u, 4 * T, tid, lds_);
+         } else { const int g_ = rfl(gate<T>(tid, (s_ & ~OPEN) + 1, job_, run_, lds_)); if (g_ != -1) return g_; }
+         { const int8_t* xq = a.xnq; const float* xd = a.xnd; const u32 c0 = sk * 256 + (sub & 6) * 32 + (sub & 1) * 16, b0 = (sk * 8 + (sub & 6)) * 4, m0 = (sk * 8 + sub) * 4 + XS; UV32 va, vb; FV32 vd;
+ #pragma unroll
+@@ -598,7 +618,7 @@
+                 for (int u = 0; u < U; ++u) v[u] = fmaf(-dk[u].ga, ms, fmaf((float) dot16(dk[u].wb, lb, 0), dk[u].fb * db, (float) dot16(dk[u].wa, la, 0) * (dk[u].fa * da)));
+                 lev<1, 8>(v, (lane & 1) != 0); lev<2, 8>(v, (lane & 2) != 0); lev<4, 8>(v, (lane & 4) != 0);
+                 float m = x * nsig(v[0]); m += dx<8>(m); m += dx<16>(m); m *= 0.25f;
+-                if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
++                if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); if((unsigned)(step>>5)<40 && d0+b<2048)tap510[(((step>>5)*2+h)*8+t)*2048+d0+b]=m; mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
+             }
+             lbar();
+             Q81* xq = a.xq[h];
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -881,3 +881,11 @@
+ #endif
+ 
+ }  // namespace strata::kernels
++
++extern "C" int copy510(float* dst){
++ return (int)hipMemcpyFromSymbol(dst,HIP_SYMBOL(strata::kernels::side::lp2::tap510),(80*8*2048+8*16896)*sizeof(float),0,hipMemcpyDeviceToHost);
++}
++
++extern "C" int precision510_set(int mode){
++ return (int)hipMemcpyToSymbol(HIP_SYMBOL(strata::kernels::side::lp2::precision510),&mode,sizeof(int),0,hipMemcpyHostToDevice);
++}
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -5181,6 +5181,20 @@
+                     hcd = true;
+                 }
+                 if (!rg_hc && !hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
++                if(l==0 && half==0 && p0>=60320 && T<=32 && std::getenv("STRATA_R510_TAP")){
++                    std::fprintf(stderr,"HC510 T=%lld rg=%d hcd=%d hdown=%d f16=%d xf16=%d stride=%lld eps=%g q8=%d\n",(long long)T,(int)rg_hc,(int)hcd,(int)hdown,(int)m.f16_io,(int)xf16,(long long)ldx,(double)EPS,int(wd->q8_scale!=nullptr));
++                    static int seq510=0;
++                    auto path=std::string(std::getenv("STRATA_R510_TAP"))+"/hc-"+std::to_string(seq510++)+"-"+std::to_string(T)+".bin";
++                    auto* fp=std::fopen(path.c_str(),"wb");if(!fp)return false;
++                    auto emit=[&](const void* x,size_t bytes){
++                        std::vector<char> buf(bytes);
++                        if(!x || cudaMemcpyAsync(buf.data(),x,bytes,cudaMemcpyDeviceToHost,m.cs)!=cudaSuccess || cudaStreamSynchronize(m.cs)!=cudaSuccess)std::abort();
++                        std::fwrite(buf.data(),1,bytes,fp);
++                    };
++                    emit(m.R,T*D*4);emit(m.xn16,T*ldx*2);emit(m.lo,T*256*4);emit(wn->data,D*4);
++                    if(wd->q8_scale){emit(wd->data,D*256);emit(wd->q8_scale,D*256/32*4);}
++                    std::fclose(fp);
++                }
+                 if (!rg_hc) gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                 pt.mark(kPfHcUp, cs);
+                 bool upmixed = false;
+@@ -5224,6 +5238,16 @@
+                 } else {
+                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
+                              m.mixed_bf_lo);
++                }
++                if(std::getenv("STRATA_R510_TAP") && p0+T>60320 && N==2048){
++                    static int seqpf=-1;
++                    if(l==0 && half==0){++seqpf;std::fprintf(stderr,"R510 B seq=%d p=%lld T=%lld upmix=%d\n",seqpf,(long long)p0,(long long)T,(int)upmixed);}
++                    int len=(int)std::min<int64_t>(T,32);
++                    std::vector<float> buf(len*N);
++                    if(cudaMemcpyAsync(buf.data(),m.mixed+(T-len)*N,len*N*4,cudaMemcpyDeviceToHost,m.cs)!=cudaSuccess || cudaStreamSynchronize(m.cs)!=cudaSuccess)return false;
++                    auto name=std::string(std::getenv("STRATA_R510_TAP"))+"/b-"+std::to_string(seqpf)+"-"+std::to_string(p0+T-len)+"-"+std::to_string(len)+".bin";
++                    auto* fp=std::fopen(name.c_str(),l==0&&half==0?"wb":"ab");if(!fp)return false;
++                    std::fwrite(buf.data(),4,buf.size(),fp);std::fclose(fp);
+                 }
+ #if defined(STRATA_HAVE_DFLASH2)
+ #ifdef STRATA_WITH_LOOP
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,5 @@
++extern "C" int precision510_set(int);
++extern "C" int copy510(float*);
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+@@ -20605,8 +20607,16 @@
+                 std::fprintf(stderr, "strata serve: after non-finite logits in a prompt window (#3465): this request reads its "
+                                      "whole prompt through the batched path, none of it through the verify windows\n");
+             }
++            static int seq510=-1;
++            ++seq510;
++            const char* route510=std::getenv("STRATA_R510");
++            if(route510 && seq510<(int)std::strlen(route510)) req_short_read=route510[seq510]=='B'?0:64;
+             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
+                 if (no_short || b - a > req_short_read) return false;
++                if(route510 && seq510<(int)std::strlen(route510)){
++                    if(route510[seq510]=='X')return b-a>4;
++                    if(route510[seq510]=='Y')return b-a<=4;
++                }
+                 if (sp.embd_rows != nullptr)
+                     for (int64_t i = a; i < b; ++i)
+                         if (sp.embd_rows[i] != nullptr) return false;
+@@ -20799,6 +20809,8 @@
+                     if (stop_req.load()) { e = "cancelled"; return false; }
+                     pp_exact = false;   // until this window and the drafter's rows are in
+                     int T = (int) std::min<int64_t>(S, b - q);
++                    if(route510 && seq510<(int)std::strlen(route510) && route510[seq510]>='1' && route510[seq510]<='8') T=std::min(T,route510[seq510]-'0');
++
+                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
+                     // one whose graph finds no VRAM is dropped as in decode
+                     if (o.lookup_max_t > 0) {
+@@ -20812,11 +20824,24 @@
+                     drive.d.layers = 0;
+                     drive.d.experts = 0;
+                     drive.d.failed = false;
++                    const char* mode510=std::getenv("STRATA_R510_PRECISE");
++                    const bool precise510=mode510 && seq510<(int)std::strlen(mode510) && mode510[seq510]=='1';
++                    if(precision510_set(precise510?1:0))return false;
++                    std::fprintf(stderr,"P510 request=%d q=%lld precise=%d\n",seq510,(long long)q,(int)precise510);
+                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
+                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+                         return false;
+                     }
++                    if(precision510_set(0))return false;
+                     if (rt.on) rt_note(T);
++                    std::fprintf(stderr,"R510 V request=%d pos=%lld T=%d\n",seq510,(long long)q,T);
++                    if(std::getenv("STRATA_R510_TAP") && q>=60320){
++                        std::vector<float> buf((80*8*2048+8*16896));
++                        if(copy510(buf.data()))return false;
++                        auto fname=std::string(std::getenv("STRATA_R510_TAP"))+"/v-"+std::to_string(seq510)+"-"+std::to_string(q)+"-"+std::to_string(T)+".bin";
++                        auto* fp=std::fopen(fname.c_str(),"wb");if(!fp)return false;
++                        std::fwrite(buf.data(),4,buf.size(),fp);std::fclose(fp);
++                    }
+                     if (nonfinite_hit(ver, "prompt")) {   // (its commit is not needed: the next request reads from 0)
+                         e = "non-finite logits (#879)";
+                         return false;
+@@ -21939,6 +21964,7 @@
+                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
+                 const auto tsp = Clock::now();
+                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
++                std::fprintf(stderr,"R510 request=%d at=%lld to=%lld read=%lld win=%d limit=%lld merge=%lld\n",seq510,(long long)at,(long long)to,(long long)read_to,(int)win,(long long)req_short_read,(long long)merge_at);
+                 const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
+                 if (sp_ok) pp_exact = true;
+                 if (trace) {

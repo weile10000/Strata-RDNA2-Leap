@@ -1,0 +1,21 @@
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -1351,6 +1351,18 @@
+         do {
+             int e[2]; e[0] = __builtin_ctzll(m); m &= m - 1; e[1] = m ? __builtin_ctzll(m) : e[0]; if (m) m &= m - 1;
+             Raw ra[U], rc[U]; rows(0, ra); rows(1, rc);
++            // R55: an unpaired token needs one dot column and one Q81 store.
++            if (e[0] == e[1]) {
++                XR<1> xs; loadx<FMT>(xs, xq, sub, [&](int) { return (u32) ((e[0] >> 3) * 64 + sb * 8) * 36; });
++                walk2<FMT, 1, U>(xs, sub, lane, 32 / U, rows, ra, rc, lds + wave * 32);
++                lbar();
++                if (wave < 2) {
++                    const float* l = lds + wave * 128 + lane;
++                    q81(hq, e[0] * 16 + b * 2 + wave, nsilu(l[0] + l[32]) * (l[64] + l[96]), lane);
++                }
++                lbar();
++                break;
++            }
+             XR<2> x; loadx<FMT>(x, xq, sub, [&](int k) { return (u32) ((e[k] >> 3) * 64 + sb * 8) * 36; });
+             walk2<FMT, 2, U>(x, sub, lane, 32 / U, rows, ra, rc, lds + wave * 64);
+             lbar();

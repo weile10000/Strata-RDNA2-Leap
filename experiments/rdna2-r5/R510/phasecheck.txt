@@ -1,0 +1,12 @@
+3 vs V 0 vs C 1126100 first8 0
+5 vs V 1126100 vs C 0 first8 0
+7 vs V 0 vs C 1126100 first8 0
+9 vs V 1126100 vs C 0 first8 0
+11 vs V 1126100 vs C 0 first8 0
+13 vs V 1126100 vs C 0 first8 0
+15 vs V 1126100 vs C 0 first8 0
+17 vs V 0 vs C 1126100 first8 0
+19 vs V 1126100 vs C 0 first8 0
+21 vs V 0 vs C 1126100 first8 0
+11 [('60327', '0'), ('60335', '1'), ('60338', '0')]
+13 [('60327', '0'), ('60335', '1'), ('60338', '0')]
