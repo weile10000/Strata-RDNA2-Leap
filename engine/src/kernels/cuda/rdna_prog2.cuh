@@ -254,7 +254,11 @@ LP_FN int gate(LP_SIG) {
             for (;;) {
                 const uint4 v = sld4(ctl + (own ? st_ : q)); const int m = v.z ? (int) v.z : Jst<T>(q & 31, r.ng), n = p == P_BELL ? 33 : up ? 32 : m;
                 if (own) { if (v.z) break; if (spin > 100u && !(s & CREW)) { const uint4 rt = sld4(ctl + q - 1); if ((int) rt.x < 33 + RXJ) { if ((int) sld4(ctl + q - 2).y >= 32) { dec = q - 1; break; } } else if ((int) rt.y >= 33 && (int) sld4(ctl + q).x < 2) { dec = q; break; } } }
-                else if (n != 255) { const int y = (int) (up ? v.y & 63u : v.y); if (y >= n) break; if (far && n > nr && y + nr >= n) { far = false; if (tid == 0) *(volatile int*) (sd + 4) = 1; } if (spin > 100u && !(s & CREW) && (int) v.x < m && (p != P_BELL || (int) sld4(ctl + q - 1).y >= 32)) { dec = q; break; } }   // (a bell job waits here before the router's phase is open)
+                else if (n != 255) { const int y = (int) (up ? v.y & 63u : v.y); if (y >= n) break; if (far && n > nr && y + nr >= n) { far = false; if (tid == 0) *(volatile int*) (sd + 4) = 1; } if (spin > 100u && !(s & CREW) && (int) v.x < m && (p != P_BELL || (int) sld4(ctl + q - 1).y >= 32)) { // A stolen Down row runs OPEN. Helper rows can reach N0/CB before GU completes.
+                    if ((q & 31) == P_DN) {
+                        const uint4 gu = sld4(ctl + q - (P_DN - P_GU));
+                        if (gu.z && gu.y >= gu.z) { dec = q; break; }
+                    } else { dec = q; break; } } }   // (a bell job waits here before the router's phase is open)
                 if (spin == 0u && far && tid == 0) *(volatile int*) (sd + 4) = 2;   // not there yet
                 if (__builtin_expect((++spin & 1023u) == 0u, 0) && over(r)) { if (tid == 0) off(r, 0x1000u + st_); dec = -2; break; }
             }
