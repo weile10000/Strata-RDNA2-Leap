@@ -1,0 +1,270 @@
+--- a/engine/src/spec/draft_policy.cpp
++++ b/engine/src/spec/draft_policy.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ // src/spec/draft_policy.cpp - see include/strata/spec/draft_policy.hpp.
+ #include "strata/spec/draft_policy.hpp"
+ 
+@@ -527,7 +528,18 @@
+         }
+ }
+ 
++static thread_local int mask512 = -1;
++extern "C" void set512(int m) { mask512=m; }
+ void DraftPolicy::set_context(long long pos) {
++    if (mask512>=0) {
++        double look=0,other=0;
++        for (double n:ok_) look+=n;
++        for (double n:mtp_n_) other+=n;
++        std::fprintf(stderr,"C512 reset=%d fixed=%d pos=%lld before=%.9g/%.9g\n",mask512,(int)fixed_,pos,look,other);
++        if (mask512&1) { ok_.fill(0); bad_.fill(0); }
++        if (mask512&2) { mtp_tok_.fill(0); mtp_n_.fill(0); }
++        mask512=-1;
++    }
+     if (!robust_) return;
+     const int nb = pos < 6000 ? 0 : pos < 24000 ? 1 : 2;
+     if (nb == bk_) return;
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,5 @@
++extern "C" void set512(int);
++extern "C" int dump512(const char*,int,long long,int);
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+@@ -22028,7 +22030,21 @@
+             std::array<float, 8> dwin_s{};   // the probabilities the current window was chosen from (STRATA_SPEC_COST)
+             // STRATA_SPEC_TRACE=<file> in serve (bench only, off by default): per round "R p T a sfx ms k match | probs | drafts | lookup draft | committed tokens"
+             static std::FILE* const df2_trace = [] { const char* tf = std::getenv("STRATA_SPEC_TRACE"); return tf != nullptr && tf[0] != '\0' ? std::fopen(tf, "a") : nullptr; }();
+-            static const bool trace_nopick = std::getenv("STRATA_SPEC_TRACE_NOPICK") != nullptr;   // the lookup draft is logged but never taken
++            static int diag_seq = -1;
++            ++diag_seq;
++            const char* modes = std::getenv("STRATA_R512_MODES");
++            const char diag_mode = modes && diag_seq < (int)std::strlen(modes) ? modes[diag_seq] : '0';
++            const bool replay = diag_mode >= 'A' && diag_mode <= 'Z';
++            if (diag_mode>='0' && diag_mode<='3') {
++                static const auto anchor512=policy;
++                policy=anchor512;
++                set512(diag_mode-'0');
++            }
++            const bool trace_nopick = replay;
++            char key512[]="STRATA_R512_PICK_A";
++            key512[sizeof(key512)-2]=diag_mode;
++            const char* selection = replay ? std::getenv(key512) : nullptr;
++            if (df2_trace) std::fprintf(df2_trace,"Q %d %c\n",diag_seq,diag_mode);   // the lookup draft is logged but never taken
+             std::array<int32_t, 8> tr_d{};
+             std::array<int32_t, 16> tr_s{};
+             int tr_k = 0, tr_match = 0;
+@@ -22999,7 +23015,7 @@
+             int32_t dfr_anchor = 0;
+             // a long suffix match: the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp skip_draft_for_lookup)
+             auto defer_df2 = [&](int a_) -> bool {
+-                if (o.suffix_draft <= 0 || df2_skip_min <= 0 || !req_df2) return false;
++                if (replay || o.suffix_draft <= 0 || df2_skip_min <= 0 || !req_df2) return false;
+                 const int ks = sfx.propose(S_look - 1, sbuf.data());
+                 if (!strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) return false;
+                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
+@@ -23085,6 +23101,21 @@
+                     if (o.suffix_draft > 0 && !first_window) {
+                         const int k = sfx.propose(S_look - 1, sbuf.data());
+                         sfx_match = sfx.last_match();
++                        // Replay only the source selection and width. Never supply a token.
++                        if (selection) {
++                            const char* q=selection;
++                            while (*q) {
++                                long long pos=-1; int width=0;
++                                if (std::sscanf(q,"%lld/%d",&pos,&width)!=2) return 1;
++                                if (pos==p) {
++                                    if (width<2 || width>S_look || width>k+1 || width>(int)sbuf.size()+1) return 1;
++                                    T=width; from_sfx=true; break;
++                                }
++                                q=std::strchr(q,',');
++                                if (!q) break;
++                                ++q;
++                            }
++                        }
+                         if (df2_trace != nullptr) {
+                             tr_k = std::min(k, 16);
+                             tr_match = sfx_match;
+@@ -23379,6 +23410,23 @@
+                         if (f) std::fclose(f);
+                     }
+                 }
++                if (df2_trace && replay) {
++                    if (p>=60355 && p<=60415) {
++                        const char* root=std::getenv("STRATA_C512_DIR");
++                        if (root && dump512(root,diag_seq,(long long)p,T)!=0) return 1;
++                    }
++                    std::vector<float> row(ver.vocab());
++                    for (int t=0;t<T;++t) {
++                        if (!ver.copy_logits(t,row.data())) return 1;
++                        int u=0,v=1;
++                        if(row[v]>row[u])std::swap(u,v);
++                        for(int j=2;j<(int)row.size();++j) {
++                            if(row[j]>row[u]){v=u;u=j;}
++                            else if(row[j]>row[v])v=j;
++                        }
++                        std::fprintf(df2_trace,"Z %lld %d %d %d %d %.9g %.9g\n",(long long)p,T,t,u,v,row[u],row[v]);
++                    }
++                }
+                 // STOP arrived while this window ran: drop it whole (serve_skip_stopped_window).  Not committed, not printed - the server throws
+                 // away every token after its STOP - so the session ends at the rows the client was sent and the next request continues
+                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
+@@ -23576,6 +23624,7 @@
+                     for (int i = 0; i <= a; ++i) std::fprintf(df2_trace, " %d", (int) outv[(size_t) i]);
+                     std::fprintf(df2_trace, "\n");
+                     tr_k = 0;
++                    std::fflush(df2_trace);
+                 }
+                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
+                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -1,4 +1,4 @@
+-// rdna_prog2.cuh - whole layers as ONE resident program (RDNA2, wave32): hyper-connection read, GDN mixer, hyper-connection read, router, doorbell,
++// r512b.cuh - whole layers as ONE resident program (RDNA2, wave32): hyper-connection read, GDN mixer, hyper-connection read, router, doorbell,
+ // expert plan, shared and routed experts, the helpers' rows, combine - and on into the next layer, inside one launch.
+ // 40 groups of 8 waves (one a compute unit) step through phases of claimed jobs.
+ //
+@@ -13,6 +13,11 @@
+ #pragma once
+ extern "C" { __device__ float __ocml_native_exp_f32(float); __device__ float __ocml_native_recip_f32(float); __device__ float __ocml_native_rsqrt_f32(float); }
+ namespace strata::kernels::side::lp2 {
++// [layer][token][attention input, FFN input, GDN pre-log x/y,
++// GDN delta/y, Down accumulation]. QSA layers skip the GDN slots.
++__device__ float tap512[40*8*22528];
++#define TAP512(t) (tap512 + (((step>>5)*8+(t))*22528))
++
+ constexpr int PLJ = 40, NP = 32, SHJ = 8, RXJ = 5;    // PLE jobs, steps a layer, jobs of the shared expert's gate / up, jobs that send the activations (beside the router's 33)
+ constexpr u32 SELW = 2051, SELS = 552, PCH = 17, PST = 20;   // cells a query attends to; words of a selection (zeros after it; the last: its count); 128-cell pieces of it, and their stride
+ constexpr int PRJ = 256;                     // LP_PROF: jobs a step keeps
+@@ -540,7 +545,7 @@
+             for (int u = 0; u < U; ++u) v[u] = (wd[u] * d) * (float) dot32(wa[u], wb[u], la, lb); }
+         lev<1, 8>(v, (lane & 1) != 0); lev<2, 8>(v, (lane & 2) != 0); lev<4, 8>(v, (lane & 4) != 0);   // lane b: the gate of dim d0 + b, this stream
+         float m = x * nsig(v[0]); m += dx<8>(m); m += dx<16>(m); m *= 0.25f;
+-        if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
++        if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); if((unsigned)(step>>5)<40 && d0+b<2048) TAP512(t)[h*2048+d0+b]=m; mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
+     }
+     lbar();
+     Q81* xq = a.xq[h];
+@@ -602,7 +607,7 @@
+                 for (int u = 0; u < U; ++u) v[u] = fmaf(-dk[u].ga, ms, fmaf((float) dot16(dk[u].wb, lb, 0), dk[u].fb * db, (float) dot16(dk[u].wa, la, 0) * (dk[u].fa * da)));
+                 lev<1, 8>(v, (lane & 1) != 0); lev<2, 8>(v, (lane & 2) != 0); lev<4, 8>(v, (lane & 4) != 0);
+                 float m = x * nsig(v[0]); m += dx<8>(m); m += dx<16>(m); m *= 0.25f;
+-                if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
++                if (lane < 8) { st(mo, (t * 2048 + d0 + b) * 4, m); if((unsigned)(step>>5)<40 && d0+b<2048) TAP512(t)[h*2048+d0+b]=m; mx[t * 64 + wave * 8 + b] = m; if (tap) st(tap, (t * ts + d0 + b) * 4, m); }
+             }
+             lbar();
+             Q81* xq = a.xq[h];
+@@ -843,7 +848,9 @@
+     const uint16_t* wr = half ? a.wb : a.wa; const u32 ao = head * 4096 + col * 32; const uint4 g0 = ld<uint4>(wr, ao), g1 = ld<uint4>(wr, ao, 16);
+     const u32 c1 = half ? QK + qh * S + col : qh * S + col, c2 = 2 * QK + head * S + col; const float *wc = a.wconv, *hi = a.hist; const float4 k1 = ld<float4>(wc, c1 * 16), k2 = ld<float4>(wc, c2 * 16);
+     float3 h1 = ld<float3>(hi, c1 * 12), h2 = ld<float3>(hi, c2 * 12);
+-    int P = (int) sld4(a.lgp).x; float pd[LN / 2]; float4 pk[LN / 8]; float cv = 0.f, c0 = 0.f;
++    int P = (int) sld4(a.lgp).x;
++    if (head==0 && tid==0) TAP512(0)[8192+1200]=(float)P;
++    float pd[LN / 2]; float4 pk[LN / 8]; float cv = 0.f, c0 = 0.f;
+     if (P > LN) {   // the log is full, or somebody else has changed the state (P = STALE: nothing to fold): the state itself, and its halfs anew
+ #pragma unroll
+         for (int r = 0; r < RP; ++r) s[r] = ld<float>(sp, so + r * HVN * S * 4);
+@@ -914,10 +921,12 @@
+ #pragma unroll
+         for (int t = 0; t < T; ++t) {
+             float* l = lds + t * L; float x = l[4 * S + col] + l[5 * S + col], y = l[6 * S + col] + l[7 * S + col];
++            float* dst512=TAP512(t)+4096+head*128+col;
++            (void) dst512;
+ #pragma unroll
+             for (int j = 0; j < t; ++j) { const float* w = W + (LN + j) * 2 * T + 2 * t; x = fmaf(w[0], dw[j], x); y = fmaf(w[1], dw[j], y); }
+             const float d = (l[2 * S + col] - x) * l[8 * S + 21]; dw[t] = d; y = fmaf(W[(LN + t) * 2 * T + 2 * t + 1], d, y) * 0.08838834764831845f; st(lg, lo + (P + t) * 1024 + 512 + col * 4, d);
+-            l[4 * S + col] = y; const float n = ws32(y * y); if (lane == 0) l[8 * S + 16 + w4] = n; }
++            dst512[8192]=d; dst512[12288]=y; l[4 * S + col] = y; const float n = ws32(y * y); if (lane == 0) l[8 * S + 16 + w4] = n; }
+     } else
+ #pragma unroll
+         for (int t = 0; t < T; ++t) { st(lg, lo + (P + t) * 1024 + col * 4, lds[t * L + S + col]); if (col == t) st(lc, (head * LC + P + t) * 4, ct[t]); }
+@@ -929,7 +938,11 @@
+ #pragma unroll
+         for (u32 k = 0; k < M; ++k) if (half + 2 * k < T) lds[(half + 2 * k) * L + 3 * S + col] = (float) zq[k]; }
+ #pragma nounroll
+-    for (u32 t = half; t < T; t += 2) { const float *l = lds + t * L, *n = l + 8 * S + 16; q81(yq, t * 128 + head * 4 + w4, l[4 * S + col] * __ocml_native_rsqrt_f32((n[0] + n[1] + n[2] + n[3]) * (1.0f / 128.0f) + a.eps) * gm * nsig(l[3 * S + col]), lane); }
++    for (u32 t = half; t < T; t += 2) { const float *l = lds + t * L, *n = l + 8 * S + 16; const float v512=l[4 * S + col] * __ocml_native_rsqrt_f32((n[0] + n[1] + n[2] + n[3]) * (1.0f / 128.0f) + a.eps) * gm * nsig(l[3 * S + col]);
++        q81(yq,t*128+head*4+w4,v512,lane);
++        TAP512(t)[4096+head*128+col]=v512;
++        q81(reinterpret_cast<Q81*>(TAP512(t)+8192),head*4+w4,v512,lane);
++    }
+     return -1;
+ }
+ // ---- QSA: query | gate, key and value rows: 9216 Q8_0 rows over 160 teams of two slabs (after 80 jobs of indexer rows, bf_rows)
+@@ -1286,16 +1299,21 @@
+             unsigned long long m = 0; bool first = false;
+             if (i < n) { m = occ[e * 2] | (unsigned long long) occ[e * 2 + 1] << 32; const bool own = (pt.x | pt.y) != 0; first = __builtin_ctzll(m) == i && own; if (first || !own) (void) __hip_atomic_fetch_or(led + (first ? 0 : 2) + (i >> 5), 1u << (i & 31), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); if (first && rm) (void) __hip_atomic_fetch_or(led + 4 + (i >> 5), 1u << (i & 31), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); }
+             lbar(); if (go) LP_T(3)
+-            const unsigned long long L = led[0] | (unsigned long long) led[1] << 32, LR = led[4] | (unsigned long long) led[5] << 32; const int E = __builtin_popcountll(L), nr = __builtin_popcountll(LR); uint4 rc = make_uint4(0, 0, 0, 0); int at = 0, k0 = 0, c = 0;
++            const unsigned long long L = led[0] | (unsigned long long) led[1] << 32, LR = led[4] | (unsigned long long) led[5] << 32; const int E = __builtin_popcountll(L), nr = __builtin_popcountll(LR); uint4 rc = make_uint4(0, 0, 0, 0); int at = 0, k0 = 0, c = 0, ordinal = 0;
+             if (go && fsl && rfl(nr)) {   // experts in host memory: each gets a free slot of this card while there are any, comes over (fetch) while the others are computed, and goes last
+                 if (i == 0) { const u32 bd = a.rt_band; u32* rc_p = bd == 0u ? &run.ctl[P_RTC].next : bd == 1u ? &run.ctl[P_RTC].done : bd == 2u ? &run.ctl[P_RTC].J : &run.ctl[P_RTC].pad[0]; led[6] = __hip_atomic_fetch_add(rc_p, (u32) nr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+                 lbar(); k0 = rfl((int) led[6]); lbar(); const int cap = rfl((int) fl[128]) > 63 ? 63 : rfl((int) fl[128]); c = cap - k0; c = c < 0 ? 0 : c > nr ? nr : c; }
+-            if (first) { const unsigned long long bl = (1ull << i) - 1; const int ir = __builtin_popcountll(LR & bl), ot = __builtin_popcountll(L & bl);
++            if (first) { const unsigned long long bl = (1ull << i) - 1; const int ir = __builtin_popcountll(LR & bl), ot = __builtin_popcountll(L & bl); ordinal = ot;
+                 if (rm && ir < c) { const int k = k0 + ir; at = E - c + ir; rc = make_uint4(fl[k], fl[64 + k], (u32) m, (u32) (m >> 32)); a.rec[65 + ir] = make_uint4(pt.x & ~1u, pt.y, rc.x, rc.y); a.rtl[k] = 0x80000000u | (u32) (step >> 5) << 8 | (u32) e; }
+                 else { at = ot - (ir < c ? ir : c); rc = make_uint4(pt.x & ~1u, pt.y, (u32) m, (u32) (m >> 32)); } }
+             uint2 hl = make_uint2(0, 0); if (lp && i < T) { const u32 b = (u32) ((led[2] | (unsigned long long) led[3] << 32) >> (8 * i)) & 255u, l = b ? i * 8 + __builtin_ctz(b) : 0xffffffffu; hl = make_uint2(l, b ? __float_as_uint(sw[l]) : 0u); }   // the other card sums a token's picks into the first one's row
+             if (go) {
+-                if (i < n) { a.w[i] = sw[i]; if (!lp && a.hlog) a.hlog[i] = e; } if (first) a.rec[at] = rc; if (lp && i < T) a.hl[i] = hl; if (i == 0) { a.rec[64] = make_uint4(E, c, led[2], led[3]); *(volatile u32*) &gu->pad[0] = c; }
++                if (i < n) { a.w[i] = sw[i]; if (!lp && a.hlog) a.hlog[i] = e; } if (first) {
++                    a.rec[at] = rc;
++                    // 65..128 reserved for fetch. Publish the same resolved address
++                    // in first-occurrence order for Down whenever RT moves experts.
++                    if (c) a.rec[129 + ordinal] = rc;
++                } if (lp && i < T) a.hl[i] = hl; if (i == 0) { a.rec[64] = make_uint4(E, c, led[2], led[3]); *(volatile u32*) &gu->pad[0] = c; }
+                 sbar(); if (i == 0) *(volatile u32*) &gu->J = SHJ + (c && !(rfl(s_) & CREW) ? 4 : 0) + 8 * E;   // opens the routed jobs (and 4 fetch jobs in single-card RT)
+                 LP_T(4) return -1; }
+         }
+@@ -1385,13 +1403,13 @@
+     const u32 off = (u32) a.down_off + row * (2u * dbb) + sb * dbb; uint4 r4 = make_uint4(0, 0, 0, 0); Raw w[U];
+     if (fr) fetched(run, step + P_FE - P_DN, 2 * fr, tid);
+     if (E) {
+-        r4 = rfl4(ld<uint4>(a.rec, 0));
++        r4 = rfl4(ld<uint4>(a.rec + (fr ? 129 : 0), 0));
+         const uint8_t* p = (const uint8_t*) (r4.x | (unsigned long long) r4.y << 32);
+         if (df == 12u) { for (int u = 0; u < U; ++u) w[u] = get<12>(p, off, sub, u * 576); }
+         else if (df == 13u) { for (int u = 0; u < U; ++u) w[u] = get<13>(p, off, sub, u * 704); }
+         else { for (int u = 0; u < U; ++u) w[u] = get<14>(p, off, sub, u * 840); }
+     }
+-    if (tid < 65) lr[tid] = ld<uint4>(a.rec, tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
++    if (tid < E) lr[tid] = ld<uint4>(a.rec + (fr ? 129 : 0), tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
+     LP_GATE
+ #pragma nounroll
+     for (int t = 0; t < T; ++t) {
+@@ -1413,6 +1431,7 @@
+     lbar();
+ #pragma nounroll
+     for (u32 i = tid; i < 64 * T; i += 256) st(a.acc, ((i >> 6) * 2048 + job * 64 + (i & 63)) * 4, lds[i]);
++    for (u32 i=tid;i<64*T;i+=256) TAP512(i>>6)[20480+job*64+(i&63)]=lds[i];
+     return -1;
+ }
+ // ---- the other card and the CPU have answered: which rows carry a value
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -685,7 +685,7 @@
+ static size_t prog2_rows8(int l) { return (size_t) l * 257 + (size_t) (l / 4) * 640; }
+ static void prog2_init(int d) {
+     using namespace side::lp2; Prog2Ws& w = g_prog2[d]; if (!side::on(128) || w.tab != nullptr) return;
+-    const size_t sz[18] = {sizeof(Args) * kTabs * kTabL, sizeof(Ctl) * NP * kTabL, 64, 8 * 256 * 4, 64, 256, 8 * 2048 * 4, 8 * 2048 * 4, 129 * 16, 64 * 16 * 36, 8 * 16 * 36, 65 * 8,
++    const size_t sz[18] = {sizeof(Args) * kTabs * kTabL, sizeof(Ctl) * NP * kTabL, 64, 8 * 256 * 4, 64, 256, 8 * 2048 * 4, 8 * 2048 * 4, 193 * 16, 64 * 16 * 36, 8 * 16 * 36, 65 * 8,
+                            ((size_t) 8 * kProg2MaxBlocks + 512) * 4, (size_t) 128 * 8 * PST * 32 * 4, 128 * PST * 4, 128 * PST * 4, 8 * SELS * 4, 128}; size_t tot = 0; for (size_t s : sz) tot += (s + 255) & ~(size_t) 255;
+     char* p = nullptr; if (cudaMalloc((void**) &p, tot) != cudaSuccess || cudaMemset(p, 0, tot) != cudaSuccess) return;
+     char* q[18]; for (int i = 0; i < 18; ++i) { q[i] = p; p += (sz[i] + 255) & ~(size_t) 255; }
+@@ -881,3 +881,13 @@
+ #endif
+ 
+ }  // namespace strata::kernels
++
++extern "C" int dump512(const char* root,int seq,long long pos,int t) {
++    if(t<1||t>8)return 1;
++    std::vector<float> h(40*8*22528);
++    if(hipMemcpyFromSymbol(h.data(),HIP_SYMBOL(strata::kernels::side::lp2::tap512),h.size()*4,0,hipMemcpyDeviceToHost)!=hipSuccess)return 2;
++    char path[1024];std::snprintf(path,sizeof(path),"%s/%d-%lld-%d.bin",root,seq,pos,t);
++    FILE* f=std::fopen(path,"wb");if(!f)return 3;
++    for(int i=0;i<40;++i) if(std::fwrite(h.data()+i*8*22528,4,t*22528,f)!=(size_t)t*22528){std::fclose(f);return 4;}
++    return std::fclose(f);
++}
