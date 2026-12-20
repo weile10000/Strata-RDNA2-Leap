@@ -1,0 +1,30 @@
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -1751,7 +1751,11 @@
+             if (is_qsa_layer(g, l)) {
+                 int64_t qi = 0; for (int64_t k = 0; k < l; ++k) qi += is_qsa_layer(g, k);
+                 const QsaState& st = ss.qsa_states[(size_t) qi]; const auto& rs = rope_scaling();
+-                if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.kv_rot || st.kv_mode != 1 || !st.host.k_q || !st.map.ctl || st.n_slots < 8 * 516 || max_blocks_ > strata::kernels::kProg2MaxBlocks ||
++                if (st.n_slots < 8 * 516) {
++                    std::fprintf(stderr,"strata verify: whole-layer FFN needs at least %d resident QSA pages, got %lld\n",8*516,(long long)st.n_slots);
++                    why = "insufficient resident QSA pages"; break;
++                }
++                if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.kv_rot || st.kv_mode != 1 || !st.host.k_q || !st.map.ctl || max_blocks_ > strata::kernels::kProg2MaxBlocks ||
+                     rs.type != strata::kernels::RopeScalingType::None || rs.freq_base != 1e7 || NH != 16 || HD != 256 || ID != 128 || IQ != 4) { why = "the attention's K/V (need --kv int8)"; break; }
+                 for (const char* m : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"}) { const WeightRef* w = v.get(m); if (!w || w->native_type != pf[m[5] == 'o' ? 1 : 2]) { why = "the attention's weights"; break; } }
+                 if (why != nullptr) break;
+@@ -1928,6 +1932,14 @@
+             }
+             if (l == lb_) std::fprintf(stderr, "strata side: the %d-token window runs its layers as resident programs (GDN whole: %d, FFN too: %d)\n", n, (int) lp_gdn, (int) lp2.on);
+         }
++#if defined(STRATA_USE_HIP)
++        // RR=2 skips CPU doorbell service. A non-resident FFN graph would
++        // publish a plan request and then wait for flags nobody will raise.
++        if (l == lb_ && route_resident() && !lp2.on && !ar_on() && !peer_autonomous_ && !batch_rec_) {
++            err = "verify: STRATA_RR=2 requires the whole-layer FFN; refusing a graph that waits for CPU service";
++            return false;
++        }
++#endif
+         if (lp2.on && !lp_on) { err = "verify: a layer left the whole-layer program"; return false; }
+         auto lp_read = [&](int part) {
+             lpa.part = part; strata::kernels::rdna_prog_launch(lpa, n, cs); return true; };

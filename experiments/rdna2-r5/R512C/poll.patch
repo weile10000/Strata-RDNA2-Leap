@@ -1,0 +1,14 @@
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -4139,7 +4139,10 @@
+         graph_launched = true;
+         if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+ #if defined(STRATA_VERIFY_HGL)
+-        (void) launch_o->query();
++        // Isolate the optional initial poll. Retain all wait-loop polls and watchdogs.
++        if (probe_this && h_seq_ && h_flag_) std::fprintf(stderr,"K512 before initial poll seq=%u flag=%u\n",*(volatile uint32_t*)h_seq_,*(volatile uint32_t*)h_flag_);
++        if (!env_on("STRATA_K512_DEFER")) (void) launch_o->query();
++        if (probe_this) std::fprintf(stderr,"K512 after initial poll deferred=%d\n",(int)env_on("STRATA_K512_DEFER"));
+ #else
+         (void) cudaStreamQuery(cs_);
+ #endif
