@@ -1,0 +1,54 @@
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -1286,16 +1286,21 @@
+             unsigned long long m = 0; bool first = false;
+             if (i < n) { m = occ[e * 2] | (unsigned long long) occ[e * 2 + 1] << 32; const bool own = (pt.x | pt.y) != 0; first = __builtin_ctzll(m) == i && own; if (first || !own) (void) __hip_atomic_fetch_or(led + (first ? 0 : 2) + (i >> 5), 1u << (i & 31), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); if (first && rm) (void) __hip_atomic_fetch_or(led + 4 + (i >> 5), 1u << (i & 31), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); }
+             lbar(); if (go) LP_T(3)
+-            const unsigned long long L = led[0] | (unsigned long long) led[1] << 32, LR = led[4] | (unsigned long long) led[5] << 32; const int E = __builtin_popcountll(L), nr = __builtin_popcountll(LR); uint4 rc = make_uint4(0, 0, 0, 0); int at = 0, k0 = 0, c = 0;
++            const unsigned long long L = led[0] | (unsigned long long) led[1] << 32, LR = led[4] | (unsigned long long) led[5] << 32; const int E = __builtin_popcountll(L), nr = __builtin_popcountll(LR); uint4 rc = make_uint4(0, 0, 0, 0); int at = 0, k0 = 0, c = 0, ordinal = 0;
+             if (go && fsl && rfl(nr)) {   // experts in host memory: each gets a free slot of this card while there are any, comes over (fetch) while the others are computed, and goes last
+                 if (i == 0) { const u32 bd = a.rt_band; u32* rc_p = bd == 0u ? &run.ctl[P_RTC].next : bd == 1u ? &run.ctl[P_RTC].done : bd == 2u ? &run.ctl[P_RTC].J : &run.ctl[P_RTC].pad[0]; led[6] = __hip_atomic_fetch_add(rc_p, (u32) nr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+                 lbar(); k0 = rfl((int) led[6]); lbar(); const int cap = rfl((int) fl[128]) > 63 ? 63 : rfl((int) fl[128]); c = cap - k0; c = c < 0 ? 0 : c > nr ? nr : c; }
+-            if (first) { const unsigned long long bl = (1ull << i) - 1; const int ir = __builtin_popcountll(LR & bl), ot = __builtin_popcountll(L & bl);
++            if (first) { const unsigned long long bl = (1ull << i) - 1; const int ir = __builtin_popcountll(LR & bl), ot = __builtin_popcountll(L & bl); ordinal = ot;
+                 if (rm && ir < c) { const int k = k0 + ir; at = E - c + ir; rc = make_uint4(fl[k], fl[64 + k], (u32) m, (u32) (m >> 32)); a.rec[65 + ir] = make_uint4(pt.x & ~1u, pt.y, rc.x, rc.y); a.rtl[k] = 0x80000000u | (u32) (step >> 5) << 8 | (u32) e; }
+                 else { at = ot - (ir < c ? ir : c); rc = make_uint4(pt.x & ~1u, pt.y, (u32) m, (u32) (m >> 32)); } }
+             uint2 hl = make_uint2(0, 0); if (lp && i < T) { const u32 b = (u32) ((led[2] | (unsigned long long) led[3] << 32) >> (8 * i)) & 255u, l = b ? i * 8 + __builtin_ctz(b) : 0xffffffffu; hl = make_uint2(l, b ? __float_as_uint(sw[l]) : 0u); }   // the other card sums a token's picks into the first one's row
+             if (go) {
+-                if (i < n) { a.w[i] = sw[i]; if (!lp && a.hlog) a.hlog[i] = e; } if (first) a.rec[at] = rc; if (lp && i < T) a.hl[i] = hl; if (i == 0) { a.rec[64] = make_uint4(E, c, led[2], led[3]); *(volatile u32*) &gu->pad[0] = c; }
++                if (i < n) { a.w[i] = sw[i]; if (!lp && a.hlog) a.hlog[i] = e; } if (first) {
++                    a.rec[at] = rc;
++                    // 65..128 reserved for fetch. Publish the same resolved address
++                    // in first-occurrence order for Down whenever RT moves experts.
++                    if (c) a.rec[129 + ordinal] = rc;
++                } if (lp && i < T) a.hl[i] = hl; if (i == 0) { a.rec[64] = make_uint4(E, c, led[2], led[3]); *(volatile u32*) &gu->pad[0] = c; }
+                 sbar(); if (i == 0) *(volatile u32*) &gu->J = SHJ + (c && !(rfl(s_) & CREW) ? 4 : 0) + 8 * E;   // opens the routed jobs (and 4 fetch jobs in single-card RT)
+                 LP_T(4) return -1; }
+         }
+@@ -1385,13 +1390,13 @@
+     const u32 off = (u32) a.down_off + row * (2u * dbb) + sb * dbb; uint4 r4 = make_uint4(0, 0, 0, 0); Raw w[U];
+     if (fr) fetched(run, step + P_FE - P_DN, 2 * fr, tid);
+     if (E) {
+-        r4 = rfl4(ld<uint4>(a.rec, 0));
++        r4 = rfl4(ld<uint4>(a.rec + (fr ? 129 : 0), 0));
+         const uint8_t* p = (const uint8_t*) (r4.x | (unsigned long long) r4.y << 32);
+         if (df == 12u) { for (int u = 0; u < U; ++u) w[u] = get<12>(p, off, sub, u * 576); }
+         else if (df == 13u) { for (int u = 0; u < U; ++u) w[u] = get<13>(p, off, sub, u * 704); }
+         else { for (int u = 0; u < U; ++u) w[u] = get<14>(p, off, sub, u * 840); }
+     }
+-    if (tid < 65) lr[tid] = ld<uint4>(a.rec, tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
++    if (tid < E) lr[tid] = ld<uint4>(a.rec + (fr ? 129 : 0), tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
+     LP_GATE
+ #pragma nounroll
+     for (int t = 0; t < T; ++t) {
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -685,7 +685,7 @@
+ static size_t prog2_rows8(int l) { return (size_t) l * 257 + (size_t) (l / 4) * 640; }
+ static void prog2_init(int d) {
+     using namespace side::lp2; Prog2Ws& w = g_prog2[d]; if (!side::on(128) || w.tab != nullptr) return;
+-    const size_t sz[18] = {sizeof(Args) * kTabs * kTabL, sizeof(Ctl) * NP * kTabL, 64, 8 * 256 * 4, 64, 256, 8 * 2048 * 4, 8 * 2048 * 4, 129 * 16, 64 * 16 * 36, 8 * 16 * 36, 65 * 8,
++    const size_t sz[18] = {sizeof(Args) * kTabs * kTabL, sizeof(Ctl) * NP * kTabL, 64, 8 * 256 * 4, 64, 256, 8 * 2048 * 4, 8 * 2048 * 4, 193 * 16, 64 * 16 * 36, 8 * 16 * 36, 65 * 8,
+                            ((size_t) 8 * kProg2MaxBlocks + 512) * 4, (size_t) 128 * 8 * PST * 32 * 4, 128 * PST * 4, 128 * PST * 4, 8 * SELS * 4, 128}; size_t tot = 0; for (size_t s : sz) tot += (s + 255) & ~(size_t) 255;
+     char* p = nullptr; if (cudaMalloc((void**) &p, tot) != cudaSuccess || cudaMemset(p, 0, tot) != cudaSuccess) return;
+     char* q[18]; for (int i = 0; i < 18; ++i) { q[i] = p; p += (sz[i] + 255) & ~(size_t) 255; }
