@@ -1,0 +1,53 @@
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -676,7 +676,7 @@
+ }
+ // The routed experts' down rows (Q4_K): 2 U rows a wave of every expert in turn, summed by token into ac (lane & 15 = u, lane >> 4 = which of the pair).  The expert at work is held decoded; the next one's
+ // rows and the next hidden row are in flight meanwhile.  (Asking for every expert's rows at once is slower: loads return in order, so all of the arithmetic would wait for the last of them.)
+-template <int DFMT, int U, class P, class W> __device__ __forceinline__ void dn_walk(F8& ac, int E, uint4 r4, Raw* w, P&& plan, const Q81* hq, u32 off, int lane, W&& weight) {   // w: the first expert's rows, already asked for; plan(g): its record
++template <int DFMT, int U, class P, class W> __device__ __forceinline__ void dn_walk(float* terms, int dim, bool wr, int E, uint4 r4, Raw* w, P&& plan, const Q81* hq, u32 off, int lane, W&& weight) {   // w: the first expert's rows, already asked for; plan(g): its record
+     constexpr bool KQ = (DFMT == 12 || DFMT == 13);
+     constexpr int dstep = (DFMT == 12 ? 576 : DFMT == 13 ? 704 : 840);
+     constexpr int xoff_b = (DFMT == 14 ? 76 : 40);
+@@ -702,7 +702,7 @@
+             if constexpr (KQ) f = fmaf(-e[u].ga, ms, f);
+             v[u] = f;
+         }
+-        float y = 0.f; if constexpr (U == 5) { y = v[4]; y += dx<1>(y); y += dx<2>(y); y += dx<4>(y); y += dx<8>(y); } const float z = t4s16(v, lane); ac[i >> 3] += (U == 5 && five ? y : z) * weight(i);
++        float y = 0.f; if constexpr (U == 5) { y = v[4]; y += dx<1>(y); y += dx<2>(y); y += dx<4>(y); y += dx<8>(y); } const float z = t4s16(v, lane); if (wr) terms[i * 64 + dim] = U == 5 && five ? y : z;
+         if (j < 0) break;
+         if (m) m &= m - 1;
+         else { m = mn & (mn - 1); ++g;
+@@ -1409,9 +1409,29 @@
+         ac[t] = t4s16(v, lane); }
+     lbar();
+     if (E) {
+-        if (df == 12u) dn_walk<12, U>(ac, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
+-        else if (df == 13u) dn_walk<13, U>(ac, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
+-        else dn_walk<14, U>(ac, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
++        // Preserve grouped expert loads, reduce by each token's route rank.
++        // A single writer owns dim throughout. The plan ends before word 1024.
++        float* terms = lds + 1024;
++        static_assert(1024 + 8 * T * 64 <= ZW - 8);
++        if (wr) {
++#pragma nounroll
++            for (int i=0;i<8*T;++i) terms[i*64+dim]=0.f;
++        }
++        if (df == 12u) dn_walk<12, U>(terms, dim, wr, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
++        else if (df == 13u) dn_walk<13, U>(terms, dim, wr, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
++        else dn_walk<14, U>(terms, dim, wr, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
++        if (wr) {
++#pragma nounroll
++            for (int t=0;t<T;++t) {
++                float sum=ac[t];
++#pragma unroll
++                for (int h=0;h<8;++h) {
++                    const int i=t*8+h;
++                    sum=fmaf(terms[i*64+dim],lw[4+i],sum);
++                }
++                ac[t]=sum;
++            }
++        }
+     }
+ #pragma nounroll
+     for (int t = 0; t < T; ++t) { const float y = ac[t]; if (wr) lds[t * 64 + dim] = y; }
