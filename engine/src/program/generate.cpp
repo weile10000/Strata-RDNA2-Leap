@@ -23412,6 +23412,25 @@ int main(int argc, char** argv) {
                 S_mtp = (n >= o.spec_long_ctx && S_mtp_uncapped > 2) ? 2 : S_mtp_uncapped;
                 mtp.set_max_drafts(S_mtp - 1);
             }
+            // R5.12D port: optional request-local DraftPolicy for greedy MTP/DF2 serve requests.
+            static const bool local_policy_on = [] {
+                const char* v = std::getenv("STRATA_R512D_LOCAL");
+                return v && std::strcmp(v, "1") == 0;
+            }();
+            std::unique_ptr<strata::spec::DraftPolicy> local_policy;
+            if (local_policy_on && (req_df2 || use_mtp) && req_temperature == 0.0f && !req_prefill_only &&
+                o.batch == 0 && o.draft_costs.empty() && !dc_learning && !dc_calib) {
+                local_policy = std::make_unique<strata::spec::DraftPolicy>(S);
+                local_policy->set_robust(spec_cost);
+                { const auto lm_ = lookup_size_mask(o); local_policy->set_sizes(lm_.lo, lm_.hi); }
+                if (!local_policy->fixed()) local_policy->set_fixed_costs(nullptr, 0);
+                static const bool noted = [] {
+                    std::fprintf(stderr, "strata serve: request-local greedy draft policy active (STRATA_R512D_LOCAL=1)\n");
+                    return true;
+                }();
+                (void) noted;
+            }
+            auto& req_policy = local_policy ? *local_policy : policy;
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
                 continue;
@@ -25207,7 +25226,7 @@ int main(int argc, char** argv) {
                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
                     // one whose graph finds no VRAM is dropped as in decode
                     if (o.lookup_max_t > 0) {
-                        T = graph_fits(policy.fit(T));
+                        T = graph_fits(req_policy.fit(T));
                         if (T < 0) { e = err; return false; }
                     }
                     for (int t = 0; t < T; ++t) {
@@ -26823,7 +26842,7 @@ int main(int argc, char** argv) {
             }
             // This request's source planner: the live policy at its start, then only committed outcomes (no round
             // times, no rows past the accepted ones: their Philox counters are drawn again by the next rounds).
-            auto source_policy = policy;
+            auto source_policy = req_policy;
             strata::core::MtpDrafter::DraftResult generation;
             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
             bool first_window = true;
@@ -27244,7 +27263,7 @@ int main(int argc, char** argv) {
                     const int match = sfx.last_match();
                     const int sfx_src = sfx.last_source();
                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
-                    const strata::spec::DraftPolicy::Pick pk = policy.choose(w.T, std::min(k, S - 1), match);
+                    const strata::spec::DraftPolicy::Pick pk = req_policy.choose(w.T, std::min(k, S - 1), match);
                     if (!pk.lookup) return;
                     w.T = pk.t;
                     for (int i = 1; i < w.T; ++i) {
@@ -27623,7 +27642,7 @@ int main(int argc, char** argv) {
                         const int c = A.spec ? 1 : 0;
                         // (a lookup's continuation is a lookup window too: its drafts are the suffix drafter's)
                         if (A.sfx || A.lk) { ++sfx_windows; sfx_drafts += A.T - 1; sfx_ok += a; if (o.suffix_draft > 0) sfx.observe(A.T - 1, a, A.sfx_src); }
-                        if (A.seq > 0 && !last) policy.observe(A.sfx || A.lk, A.T, a, A.sfx_match, now - last_verdict);
+                        if (A.seq > 0 && !last) req_policy.observe(A.sfx || A.lk, A.T, a, A.sfx_match, now - last_verdict);
                         cls_ms[c] += now - last_verdict;
                         cls_tok[c] += a + 1;
                         cls_n[c] += 1;
@@ -28444,7 +28463,7 @@ int main(int argc, char** argv) {
 #endif
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
-                policy.set_context(p);
+                req_policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
                 bool from_sfx = false;
                 int sfx_pad = 0;      // a learning stretch's lookup window longer than the proposal: the filler rows (DraftPolicy::Pick::pad)
@@ -28492,7 +28511,7 @@ int main(int argc, char** argv) {
                     } else {
                         const int kd = sfx_propose_once(S_look - 1);
                         const int md = sfx_cached_match;
-                        const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
+                        const strata::spec::DraftPolicy::Pick pk = kd > 0 ? req_policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                         // the taps this round reads: on a layer split every stage's rows are gathered onto the drafter's
                         // card, and a bare ver.tap_dev() is one verifier's buffer - null on a stage that holds none of the
                         // tapped layers, which the drafter could only report as "the taps buffer moved after capture"
@@ -28571,7 +28590,7 @@ int main(int argc, char** argv) {
                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
                             const strata::spec::DraftPolicy::Pick pk = probabilistic
-                                ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match, dc_learning ? S_look - 1 : 0);
+                                ? source_policy.choose(S_mtp, k, sfx_match) : req_policy.choose(T, k, sfx_match, dc_learning ? S_look - 1 : 0);
                             if (pk.lookup && !trace_nopick && pk.t - 1 <= (int) sbuf.size()) {
                                 T = pk.t; from_sfx = true;
                                 if (pk.pad > 0) {
@@ -28588,7 +28607,7 @@ int main(int argc, char** argv) {
                         } else if (k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
                             // no proposal at all: a learning stretch may still time a lookup-type window size (every row after the first is filler,
                             // the MTP's own first guess repeated; the verifier rejects them), so that sizes only lookups reach get measured
-                            const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
+                            const int s = req_policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
                             if (s > 0) {
                                 T = s; from_sfx = true; sfx_pad = s - 1; sfx_match = 0;
                                 for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
@@ -28629,7 +28648,7 @@ int main(int argc, char** argv) {
                     if (chain_n > 0 && !chain_fixed) {
                         double p_mtp = 1.0;
                         for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
-                        chain_n = policy.chain(T, p_mtp, chain_n, cm);
+                        chain_n = req_policy.chain(T, p_mtp, chain_n, cm);
                     }
                     if (chain_n > 0 && o.lookup_max_t > 0) {
                         const int t = graph_fits(T + chain_n);
@@ -28642,7 +28661,7 @@ int main(int argc, char** argv) {
                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
                 bool win_forced = false;
                 if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
-                    const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
+                    const int sx = req_policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
 #ifdef STRATA_RTX30_CUDA
@@ -29392,15 +29411,15 @@ int main(int argc, char** argv) {
                     std::fprintf(df2_trace, "\n");
                     tr_k = 0;
                 }
-                if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
-                if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
+                if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) req_policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
+                if (dc_learning || dc_calib) req_policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
-                    policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                    req_policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 else if (timed_round && !eos && chain_n == 0)
-                    policy.observe(from_sfx, T, a, sfx_match,
+                    req_policy.observe(from_sfx, T, a, sfx_match,
                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
-                    policy.observe_chain(T_mtp, chain_n, a, cm,
+                    req_policy.observe_chain(T_mtp, chain_n, a, cm,
                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (eos) { finish = "stop"; break; }
                 if (stop_req.load()) {

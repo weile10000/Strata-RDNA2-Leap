@@ -48,7 +48,9 @@
     "STRATA_ADAPT_FETCH": "1",
     "STRATA_PIN_BY_NEED": "0",
     "STRATA_FN_IQ3S_AUTO": "1",
-    "STRATA_FUSE_CONVAB": "1"
+    "STRATA_FUSE_CONVAB": "1",
+    "STRATA_R57_KEEP": "2",
+    "STRATA_R512D_LOCAL": "1"
   },
   "reasoning_budget_tokens": 0,
   "reasoning_loop_recovery": "stop",

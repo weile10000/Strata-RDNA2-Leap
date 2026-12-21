@@ -1,6 +1,8 @@
 // CPU-only ownership and matching policy for --serve's parked conversations.
 // Token equality, image identity, and steering mode are all required for reuse.
 #pragma once
+#include <cstdio>
+#include <cstdlib>
 
 #include "strata/core/conversation_buffer.hpp"
 
@@ -498,9 +500,30 @@ public:
 
     // Reserve before allocating a snapshot. held is an incoming image removed
     // with take() but still alive during the exchange; count it against RAM too.
+    // R5.7 port: only the newest K parked pin holders have immunity when STRATA_R57_KEEP=K.
+    static size_t pin_limit57() {
+        static const size_t limit = []() -> size_t {
+            const char* p = std::getenv("STRATA_R57_KEEP");
+            if (!p || !*p) return SIZE_MAX;
+            size_t n = 0;
+            auto end = p + std::char_traits<char>::length(p);
+            auto r = std::from_chars(p, end, n);
+            return r.ec == std::errc{} && r.ptr == end ? n : SIZE_MAX;
+        }();
+        return limit;
+    }
+    bool stays57(size_t i) const {
+        if (guarded_ && serials_[i] == guarded_) return true;
+        if (!entries_[i].pinned()) return false;
+        size_t k = pin_limit57();
+        if (k >= entries_.size()) return true;
+        for (size_t j = entries_.size(); k && j > i + 1; )
+            if (entries_[--j].pinned()) --k;
+        return k != 0;
+    }
     bool make_room(size_t incoming, size_t held = 0) {
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
-        auto stays = [&](size_t i) { return entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_); };
+        auto stays = [&](size_t i) { return stays57(i); };
         if (guarded_ != 0 && index_of(guarded_) != SIZE_MAX) {
             // with everything else gone, would it fit beside the entries that stay (the guarded donor and any pinned
             // shared prefix)?  If not, evict nothing
@@ -547,7 +570,7 @@ public:
     /// The bytes the next evict_oldest() frees (0: nothing can go) - for the RAM gate's progress check (evict_for_ram)
     size_t oldest_evictable_bytes() const {
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) return entries_[i].bytes();
+            if (!stays57(i)) return entries_[i].bytes();
         return 0;
     }
     /// #2253 (PR by alanthinker, from Arthur031221's #1394): what evict_oldest() could give back in all - every parked entry
@@ -556,7 +579,7 @@ public:
     size_t evictable_bytes() const {
         size_t n = 0;
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (!entries_[i].pinned() && !(guarded_ != 0 && serials_[i] == guarded_)) n += entries_[i].bytes();
+            if (!stays57(i)) n += entries_[i].bytes();
         return n;
     }
 
@@ -760,7 +783,7 @@ private:
     bool drop_oldest() {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
-            if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
+            if (stays57(i)) continue;
             bytes_ -= entries_[i].bytes();
             SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
             erase(i);
