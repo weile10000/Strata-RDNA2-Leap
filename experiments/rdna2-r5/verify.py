@@ -23,6 +23,10 @@ with tempfile.TemporaryDirectory() as tmp:
         if patch.parent.name == "R512G":
             for dep in ("R512B/plan.patch", "R512D/local.patch"):
                 git("apply", "--cached", str(HERE / dep))
+            if patch.name in ("serial.patch", "wide.patch"):
+                git("apply", "--cached", str(HERE / "R512G/token.patch"))
+            if patch.name == "wide.patch":
+                git("apply", "--cached", str(HERE / "R512G/serial.patch"))
         if patch == HERE / "R512F/width.patch":
             for dep in ("R512E/precision.patch", "R512B/plan.patch", "R512D/local.patch"):
                 git("apply", "--cached", str(HERE / dep))

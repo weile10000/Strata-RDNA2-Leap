@@ -1,0 +1,178 @@
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -812,60 +812,54 @@
+     return -1;
+ }
+ // ---- conv, the q / k norms, the a / b rows, the recurrence, the output norm and its q8_1 image: one job a value head.
+-// The state in memory is the one of P kept tokens ago; since then S = e^C S0 + sum_s e^(C - C_s) k_s d_s (C: the summed log gates).  So a window only reads S0 (one pass, 2 T products), a kept token
+-// costs nothing but its place in the log, and the log is folded into the state once it holds more than LN tokens.
++// One sequential FP32 update per token. Save candidate (k, delta, decay)
++// and replay only the accepted prefix before the next window or export.
+ template <int R0, int N> struct Rows {   // 16 rows whose k (q) values sit across the lanes of one register
+     __device__ static __forceinline__ void dot(const float* s, float k, float q, float& a, float& b) { a = fmaf(share<N>(k), s[R0 + N], a); b = fmaf(share<N>(q), s[R0 + N], b); if constexpr (N < 15) Rows<R0, N + 1>::dot(s, k, q, a, b); }
+     __device__ static __forceinline__ void add(float* s, float k, float d) { s[R0 + N] = fmaf(share<N>(k), d, s[R0 + N]); if constexpr (N < 15) Rows<R0, N + 1>::add(s, k, d); }
+ };
+ __device__ __forceinline__ float nexp(float x) { return __ocml_native_exp_f32(x); }
+-__device__ __forceinline__ void fold(float* s, const float* lg, const float* lc, int P, u32 head, int tid, float* lds) {   // s: 64 rows of (half, column)
+-    const u32 col = tid & 127, half = tid >> 7; const int lane = tid & 31; const float cv = ld<float>(lc, (head * LC + lane) * 4);
+-#pragma unroll
+-    for (int i = 0; i < LC; ++i) lds[i * 256 + tid] = ld<float>(lg, (head * LC * 256 + tid) * 4, i * 1024);
+-    lbar();
+-    const float c0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, cv), P - 1)), e0 = nexp(c0), wv = nexp(c0 - cv);
+-#pragma unroll
+-    for (int r = 0; r < 64; ++r) s[r] *= e0;
+-#pragma nounroll
+-    for (int i = 0; i < P; ++i) { const float* l = lds + i * 256; const float d = l[128 + col] * __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, wv), i)); const int e = half * 64 + (lane & 15); float k[4];
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) k[j] = l[e + 16 * j];
+-        Rows<0, 0>::add(s, k[0], d); Rows<16, 0>::add(s, k[1], d); Rows<32, 0>::add(s, k[2], d); Rows<48, 0>::add(s, k[3], d); }
++__device__ __forceinline__ void advance_g(float* s, const float* key, int e, float decay, float delta) {
++#pragma unroll
++    for (int j=0;j<4;++j) {
++        const float k=key[e+16*j];
++#pragma unroll
++        for(int h=0;h<16;++h) {
++            const int r=16*j+h;
++            s[r]=fmaf(__builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,k),h)),delta,s[r]*decay);
++        }
++    }
++}
++__device__ __forceinline__ void fold(float* s,const float* lg,const float* lc,int P,u32 head,int tid,float* lds) {
++    const int e=(tid>>7)*64+(tid&15);
++#pragma nounroll
++    for(int i=0;i<P;++i) {
++        lds[256*i+tid]=ld<float>(lg,((head*LC+i)*256+tid)*4);
++        if(!tid) lds[256*8+i]=ld<float>(lc,(head*LC+i)*4);
++    }
++    lbar();
++#pragma nounroll
++    for(int i=0;i<P;++i)
++        advance_g(s,lds+256*i,e,lds[256*8+i],lds[256*i+128+(tid&127)]);
++    lbar();
+ }
+ LP_FN int rec(LP_SIG) {
+     LP_PRO const int head = job0; const bool off = a.zh != nullptr;
+     constexpr int S = 128, HVN = 32, QK = 2048, C = 8192, RP = 64, NV = p2(2 * T);
+     const u32 col = tid & 127, half = tid >> 7, w4 = wave & 3, qh = STRATA_GDN_QH(head, 16, 32);
+-    float s[RP]; float *sp = a.state, *lg = a.lg, *lc = a.lgc; const u32 so = ((half * RP * HVN + head) * S + col) * 4, lo = (u32) head * LC * 1024, ho = ((head * 2 + half) * 4 + w4) * 4096 + lane * 16, ho2 = opq(ho + 2048); _Float16* sh = a.sh; uint4 hf[8];
+-#pragma unroll
+-    for (int k = 0; k < 8; ++k) hf[k] = ld<uint4>(sh, k < 4 ? ho : ho2, (k & 3) * 512);
++    float s[RP]; float *sp = a.state, *lg = a.lg, *lc = a.lgc; const u32 so = ((half * RP * HVN + head) * S + col) * 4, lo = (u32) head * LC * 1024, ho = ((head * 2 + half) * 4 + w4) * 4096 + lane * 16, ho2 = opq(ho + 2048);
+     const uint16_t* wr = half ? a.wb : a.wa; const u32 ao = head * 4096 + col * 32; const uint4 g0 = ld<uint4>(wr, ao), g1 = ld<uint4>(wr, ao, 16);
+     const u32 c1 = half ? QK + qh * S + col : qh * S + col, c2 = 2 * QK + head * S + col; const float *wc = a.wconv, *hi = a.hist; const float4 k1 = ld<float4>(wc, c1 * 16), k2 = ld<float4>(wc, c2 * 16);
+     float3 h1 = ld<float3>(hi, c1 * 12), h2 = ld<float3>(hi, c2 * 12);
+-    int P = (int) sld4(a.lgp).x; float pd[LN / 2]; float4 pk[LN / 8]; float cv = 0.f, c0 = 0.f;
+-    if (P > LN) {   // the log is full, or somebody else has changed the state (P = STALE: nothing to fold): the state itself, and its halfs anew
+-#pragma unroll
+-        for (int r = 0; r < RP; ++r) s[r] = ld<float>(sp, so + r * HVN * S * 4);
+-        if (P < STALE) { fold(s, lg, lc, P, head, tid, lds);
+-#pragma unroll
+-            for (int r = 0; r < RP; ++r) st(sp, so + r * HVN * S * 4, s[r]); }
+-#pragma unroll
+-        for (int k = 0; k < 8; ++k) { const float* f = s + 8 * k; auto two = [](float x, float y) { H2 h; h.x = (_Float16) x; h.y = (_Float16) y; return __builtin_bit_cast(u32, h); }; st(sh, (k < 4 ? ho : ho2) + (k & 3) * 512, make_uint4(two(f[0], f[1]), two(f[2], f[3]), two(f[4], f[5]), two(f[6], f[7]))); }
+-        P = 0;
+-#pragma unroll
+-        for (int i = 0; i < LN / 2; ++i) pd[i] = 0.f;
+-    } else {
+-#pragma unroll
+-        for (int k = 0; k < 8; ++k) { const u32 w[4] = {hf[k].x, hf[k].y, hf[k].z, hf[k].w};
+-#pragma unroll
+-            for (int i = 0; i < 4; ++i) { const H2 h = __builtin_bit_cast(H2, w[i]); s[8 * k + 2 * i] = (float) h.x; s[8 * k + 2 * i + 1] = (float) h.y; } }
+-#pragma unroll
+-        for (int i = 0; i < LN / 2; ++i) pd[i] = (int) half + 2 * i < P ? ld<float>(lg, lo + (half + 2 * i) * 1024 + 512 + col * 4) : 0.f;   // only the kept tokens' slots: a slot past P holds whatever an older window left there (a NaN there times its weight 0 is NaN: gibberish 2026-12-10)
+-#pragma unroll
+-        for (int i = 0; i < LN / 8; ++i) pk[i] = (int) wave + 8 * i < P ? ld<float4>(lg, lo + (wave + 8 * i) * 1024 + lane * 16) : make_float4(0.f, 0.f, 0.f, 0.f);
+-        cv = ld<float>(lc, (head * LC + lane) * 4); if (P > 0) c0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, cv), P - 1)); }
++    const int P=(int)sld4(a.lgp).x;
++#pragma unroll
++    for(int j=0;j<64;++j) s[j]=ld<float>(sp,so+j*HVN*S*4);
+     LP_GATE
++    if(P>0 && P<STALE) {
++        fold(s,lg,lc,P,head,tid,lds);
++#pragma unroll
++        for(int j=0;j<64;++j) st(sp,so+j*HVN*S*4,s[j]);
++    }
+     // a token's LDS: q, k, v, z (128 each), both halves' sums for the delta and for the output (4 x 128), 8 + 8 wave sums, 4 norm sums, the log gate, beta; then W[slot][2 T]
+     constexpr int L = 8 * S + 22; float* W = lds + L * T; const float *qk = a.qkv, *zp = a.z, *mp = a.mixed;
+ #pragma nounroll
+@@ -883,44 +877,33 @@
+         if (tid == (int) t) { const float* g = l + 8 * S + 8; const float v = g[0] + g[1] + g[2] + g[3] + ld<float>(a.dt, head * 4); l[8 * S + 20] = (v > 20.0f ? v : log1pf(__expf(v))) * ld<float>(a.ssa, head * 4); l[8 * S + 21] = nsig(g[4] + g[5] + g[6] + g[7]); }
+     }
+     lbar();
+-    // every slot's key against every token's k and q: one wave a slot
+-    float ct[T], lt = 0.f, lj = 0.f; { float c = c0;
+-#pragma unroll
+-        for (int t = 0; t < T; ++t) { c += lds[t * L + 8 * S + 20]; ct[t] = c; if ((lane >> 1) == t) lt = c; if (wave == t) lj = c; } }
+-    const float4* lf = reinterpret_cast<const float4*>(lds);
+-    auto key = [&](int slot, float4 k, float cs) { float v[NV];
+-#pragma unroll
+-        for (int t = 0; t < NV / 2; ++t) { v[2 * t] = v[2 * t + 1] = 0.f; if (t < T) { const float* l = lds + t * L + lane * 4; v[2 * t] = k.x * l[S] + k.y * l[S + 1] + k.z * l[S + 2] + k.w * l[S + 3]; v[2 * t + 1] = k.x * l[0] + k.y * l[1] + k.z * l[2] + k.w * l[3]; } }
+-        const float r = tsum<NV>(v, lane); if (lane < 2 * T) W[slot * 2 * T + lane] = r * nexp(lt - cs); };
+-#pragma nounroll
+-    for (int i = 0; i < LN / 8; ++i) { const int sl = wave + 8 * i; if (sl < P) { const float4 k = i == 0 ? pk[0] : i == 1 ? pk[1] : pk[2]; key(sl, k, __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, cv), sl))); } else if (lane < 2 * T) W[sl * 2 * T + lane] = 0.f; }
+-    if (wave < T) { const float* l = lds + wave * L + S + lane * 4; key(LN + wave, make_float4(l[0], l[1], l[2], l[3]), lj); }
+-    lbar(); (void) lf;
+-    // the state's and the log's share of S^T k and S^T q
+-#pragma nounroll
+-    for (int t = 0; t < T; ++t) {
+-        float* l = lds + t * L; float k[4], q[4], x = 0.f, y = 0.f; const int e = half * RP + (lane & 15);
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) { k[j] = l[S + e + 16 * j]; q[j] = l[e + 16 * j]; }
+-        Rows<0, 0>::dot(s, k[0], q[0], x, y); Rows<16, 0>::dot(s, k[1], q[1], x, y); Rows<32, 0>::dot(s, k[2], q[2], x, y); Rows<48, 0>::dot(s, k[3], q[3], x, y);
+-        c0 += l[8 * S + 20]; const float et = nexp(c0), *w = W + half * 2 * T + 2 * t; x *= et; y *= et;
+-#pragma unroll
+-        for (int i = 0; i < LN / 2; ++i) { x = fmaf(w[i * 4 * T], pd[i], x); y = fmaf(w[i * 4 * T + 1], pd[i], y); }
+-        l[(4 + half) * S + col] = x; l[(6 + half) * S + col] = y;
+-    }
+-    lbar();
+-    // the window's own tokens, one after the other: a column needs no other column
+-    if (half == 0) { float dw[T];
+-#pragma unroll
+-        for (int t = 0; t < T; ++t) {
+-            float* l = lds + t * L; float x = l[4 * S + col] + l[5 * S + col], y = l[6 * S + col] + l[7 * S + col];
+-#pragma unroll
+-            for (int j = 0; j < t; ++j) { const float* w = W + (LN + j) * 2 * T + 2 * t; x = fmaf(w[0], dw[j], x); y = fmaf(w[1], dw[j], y); }
+-            const float d = (l[2 * S + col] - x) * l[8 * S + 21]; dw[t] = d; y = fmaf(W[(LN + t) * 2 * T + 2 * t + 1], d, y) * 0.08838834764831845f; st(lg, lo + (P + t) * 1024 + 512 + col * 4, d);
+-            l[4 * S + col] = y; const float n = ws32(y * y); if (lane == 0) l[8 * S + 16 + w4] = n; }
+-    } else
+-#pragma unroll
+-        for (int t = 0; t < T; ++t) { st(lg, lo + (P + t) * 1024 + col * 4, lds[t * L + S + col]); if (col == t) st(lc, (head * LC + P + t) * 4, ct[t]); }
++    const int e=half*64+(lane&15);
++#pragma nounroll
++    for(int t=0;t<T;++t) {
++        float* l=lds+t*L;
++        const float decay=nexp(l[8*S+20]);
++        float x=0.f;
++#pragma unroll
++        for(int j=0;j<64;++j) x=fmaf(s[j]*decay,l[S+half*64+j],x);
++        l[(4+half)*S+col]=x;
++        lbar();
++        const float delta=(l[2*S+col]-(l[4*S+col]+l[5*S+col]))*l[8*S+21];
++        advance_g(s,l+S,e,decay,delta);
++        float y=0.f;
++#pragma unroll
++        for(int j=0;j<64;++j) y=fmaf(s[j],l[half*64+j],y);
++        l[(6+half)*S+col]=y;
++        if(!half) st(lg,lo+t*1024+512+col*4,delta);
++        else st(lg,lo+t*1024+col*4,l[S+col]);
++        if(!tid) st(lc,(head*LC+t)*4,decay);
++        lbar();
++        if(!half) {
++            y=(l[6*S+col]+l[7*S+col])*0.08838834764831845f;
++            l[4*S+col]=y;
++            const float norm=ws32(y*y);
++            if(!lane) l[8*S+16+w4]=norm;
++        }
++    }
+     lbar();
+     const float gm = ld<float>(a.gamma, col * 4); Q81* yq = a.yq;
+     if (off) { wait_z(run, a, tid, lds_); constexpr int M = (T + 1) / 2; const _Float16* zh = a.zh; _Float16 zq[M];
+@@ -1623,7 +1606,7 @@
+ __global__ void ple_fold(const Args* tab, const int* lgp) {   // the last 9 value rows, by their factors and weights, into the engine's history: 4 x 8 groups a row
+     const Args& a = tab[1]; if (a.pcw == nullptr || lgp[0] >= STALE) return; const int c = blockIdx.x * 256 + threadIdx.x, row = blockIdx.y, r = (lgp[1] - 9 + row) & 31;
+     a.phist[(size_t) c * 9 + row] = a.pring[(size_t) r * 2048 + (c & 2047)] * a.pcg[r * 4 + (c >> 11)] * a.pgc[c]; }
+-__global__ void log_count(int* lgp, const int* keep) { const int P = *lgp; *lgp = keep ? (P > LN ? 0 : P) + *keep : STALE; if (keep && *keep > 0) lgp[1] = keep[2] + *keep; }   // lgp[1]: the next position.   // (after a fold from outside the state may change: the next window makes its halfs anew)
++__global__ void log_count(int* lgp, const int* keep) { *lgp = keep ? *keep : STALE; if (keep && *keep > 0) lgp[1] = keep[2] + *keep; }   // lgp[1]: the next position.   // (after a fold from outside the state may change: the next window makes its halfs anew)
+ __global__ void __launch_bounds__(256) to_i8(const uint16_t* w, int8_t* q, float* s) {   // bf16 rows of 2048 as int8 codes and a scale: one group a row
+     __shared__ float mx[8]; const int tid = threadIdx.x, r = blockIdx.x; const uint16_t* p = w + (size_t) r * 2048 + tid * 8; float v[8], m = 0.f;
+     for (int k = 0; k < 8; ++k) { v[k] = __uint_as_float((u32) p[k] << 16); m = fmaxf(m, fabsf(v[k])); }

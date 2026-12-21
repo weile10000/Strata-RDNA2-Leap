@@ -1,0 +1,58 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -20617,6 +20617,11 @@
+             // read batched and its header still goes through the windows.  Picture rows need the batched path.
+             // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
+             static const bool no_short = std::getenv("STRATA_CKPT_REREAD") != nullptr;
++            static int g_index=-1;
++            ++g_index;
++            const char* schedule=std::getenv("STRATA_G_WIDTH");
++            const int g_cap=schedule && g_index<(int)std::strlen(schedule)?schedule[g_index]-'0':0;
++            const char* g_dump=std::getenv("STRATA_G_ROWS");
+             int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
+             if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
+                 short_read_off_once = false;
+@@ -23154,6 +23159,16 @@
+                         T = t;
+                     }
+                 }
++                // Diagnostic: exercise actual suffix widths only with a real proposal.
++                if (!first_window && req_df2 && g_cap>=7 && S_look>=g_cap &&
++                    o.suffix_draft>0 && (int)sbuf.size()>=g_cap-1 && !dc_learning) {
++                    const int proposed=sfx.propose(S_look-1,sbuf.data());
++                    if (proposed>=g_cap-1) {
++                        const int fit=o.lookup_max_t>0?graph_fits(g_cap):g_cap;
++                        if(fit==g_cap) { T=fit; from_sfx=true; sfx_pad=0; sfx_match=sfx.last_match(); }
++                    }
++                }
++                if (!first_window && g_cap>=1 && g_cap<=8 && req_df2) T=std::min(T,g_cap);
+                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
+                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
+                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
+@@ -23583,6 +23598,17 @@
+                 if (gated_proposal && !eos && !initial_round && timed_round)   // after the next draft: its counters too
+                     source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
+                                              std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
++                if (g_dump && g_cap>0 && timed_round) {
++                    const std::string path=std::string(g_dump)+"/seq"+std::to_string(g_index);
++                    std::FILE* f=std::fopen(path.c_str(),"ab");
++                    if(!f)return 1;
++                    std::vector<float> row(ver.vocab());
++                    for(int t=0;t<=a;++t) {
++                        if(!ver.copy_logits(t,row.data()) ||
++                           std::fwrite(row.data(),sizeof(float),row.size(),f)!=row.size()) return 1;
++                    }
++                    if(std::fclose(f))return 1;
++                }
+                 if (df2_trace != nullptr && timed_round) {
+                     std::fprintf(df2_trace, "R %lld %d %d %d %.3f %d %d |", (long long) p, T, a, from_sfx ? 1 : 0,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - round0).count(), tr_k, tr_match);
+@@ -23593,7 +23619,7 @@
+                     for (int i = 0; i < tr_k; ++i) std::fprintf(df2_trace, " %d", (int) tr_s[(size_t) i]);
+                     std::fprintf(df2_trace, " |");
+                     for (int i = 0; i <= a; ++i) std::fprintf(df2_trace, " %d", (int) outv[(size_t) i]);
+-                    std::fprintf(df2_trace, "\n");
++                    std::fprintf(df2_trace, "\n"); std::fflush(df2_trace);
+                     tr_k = 0;
+                 }
+                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) req_policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
