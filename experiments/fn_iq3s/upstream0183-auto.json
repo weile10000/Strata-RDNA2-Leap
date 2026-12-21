@@ -24,7 +24,7 @@
     "--kv-resident",
     "32768",
     "--vram-reserve-mib",
-    "400",
+    "1024",
     "--prefill",
     "auto:16384",
     "--adapt-every",
