@@ -1,0 +1,467 @@
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 91c258dec..dc8a7362a 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -1751,7 +1751,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             if (is_qsa_layer(g, l)) {
+                 int64_t qi = 0; for (int64_t k = 0; k < l; ++k) qi += is_qsa_layer(g, k);
+                 const QsaState& st = ss.qsa_states[(size_t) qi]; const auto& rs = rope_scaling();
+-                if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.kv_rot || st.kv_mode != 1 || !st.host.k_q || !st.map.ctl || st.n_slots < 8 * 516 || max_blocks_ > strata::kernels::kProg2MaxBlocks ||
++                if (st.n_slots < 8 * 516) {
++                    std::fprintf(stderr,"strata verify: whole-layer FFN needs at least %d resident QSA pages, got %lld\n",8*516,(long long)st.n_slots);
++                    why = "insufficient resident QSA pages"; break;
++                }
++                if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid || st.kv_rot || st.kv_mode != 1 || !st.host.k_q || !st.map.ctl || max_blocks_ > strata::kernels::kProg2MaxBlocks ||
+                     rs.type != strata::kernels::RopeScalingType::None || rs.freq_base != 1e7 || NH != 16 || HD != 256 || ID != 128 || IQ != 4) { why = "the attention's K/V (need --kv int8)"; break; }
+                 for (const char* m : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"}) { const WeightRef* w = v.get(m); if (!w || w->native_type != pf[m[5] == 'o' ? 1 : 2]) { why = "the attention's weights"; break; } }
+                 if (why != nullptr) break;
+@@ -1928,6 +1932,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+             }
+             if (l == lb_) std::fprintf(stderr, "strata side: the %d-token window runs its layers as resident programs (GDN whole: %d, FFN too: %d)\n", n, (int) lp_gdn, (int) lp2.on);
+         }
++#if defined(STRATA_USE_HIP)
++        // RR=2 skips CPU doorbell service. A non-resident FFN graph would
++        // publish a plan request and then wait for flags nobody will raise.
++        if (l == lb_ && route_resident() && !lp2.on && !ar_on() && !peer_autonomous_ && !batch_rec_) {
++            err = "verify: STRATA_RR=2 requires the whole-layer FFN; refusing a graph that waits for CPU service";
++            return false;
++        }
++#endif
+         if (lp2.on && !lp_on) { err = "verify: a layer left the whole-layer program"; return false; }
+         auto lp_read = [&](int part) {
+             lpa.part = part; strata::kernels::rdna_prog_launch(lpa, n, cs); return true; };
+diff --git a/engine/src/kernels/cuda/rdna_mmvq.cu b/engine/src/kernels/cuda/rdna_mmvq.cu
+index 927e26fe1..90b7373e6 100644
+--- a/engine/src/kernels/cuda/rdna_mmvq.cu
++++ b/engine/src/kernels/cuda/rdna_mmvq.cu
+@@ -685,7 +685,7 @@ static uint32_t prog2_ng(int d = -1, int* out_mp = nullptr, int* out_cu = nullpt
+ static size_t prog2_rows8(int l) { return (size_t) l * 257 + (size_t) (l / 4) * 640; }
+ static void prog2_init(int d) {
+     using namespace side::lp2; Prog2Ws& w = g_prog2[d]; if (!side::on(128) || w.tab != nullptr) return;
+-    const size_t sz[18] = {sizeof(Args) * kTabs * kTabL, sizeof(Ctl) * NP * kTabL, 64, 8 * 256 * 4, 64, 256, 8 * 2048 * 4, 8 * 2048 * 4, 129 * 16, 64 * 16 * 36, 8 * 16 * 36, 65 * 8,
++    const size_t sz[18] = {sizeof(Args) * kTabs * kTabL, sizeof(Ctl) * NP * kTabL, 64, 8 * 256 * 4, 64, 256, 8 * 2048 * 4, 8 * 2048 * 4, 193 * 16, 64 * 16 * 36, 8 * 16 * 36, 65 * 8,
+                            ((size_t) 8 * kProg2MaxBlocks + 512) * 4, (size_t) 128 * 8 * PST * 32 * 4, 128 * PST * 4, 128 * PST * 4, 8 * SELS * 4, 128}; size_t tot = 0; for (size_t s : sz) tot += (s + 255) & ~(size_t) 255;
+     char* p = nullptr; if (cudaMalloc((void**) &p, tot) != cudaSuccess || cudaMemset(p, 0, tot) != cudaSuccess) return;
+     char* q[18]; for (int i = 0; i < 18; ++i) { q[i] = p; p += (sz[i] + 255) & ~(size_t) 255; }
+diff --git a/engine/src/kernels/cuda/rdna_prog2.cuh b/engine/src/kernels/cuda/rdna_prog2.cuh
+index 9de03414d..019f7516e 100644
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -676,7 +676,7 @@ template <int FMT, int NC, int U, class P> __device__ __forceinline__ void walk2
+ }
+ // The routed experts' down rows (Q4_K): 2 U rows a wave of every expert in turn, summed by token into ac (lane & 15 = u, lane >> 4 = which of the pair).  The expert at work is held decoded; the next one's
+ // rows and the next hidden row are in flight meanwhile.  (Asking for every expert's rows at once is slower: loads return in order, so all of the arithmetic would wait for the last of them.)
+-template <int DFMT, int U, class P, class W> __device__ __forceinline__ void dn_walk(F8& ac, int E, uint4 r4, Raw* w, P&& plan, const Q81* hq, u32 off, int lane, W&& weight) {   // w: the first expert's rows, already asked for; plan(g): its record
++template <int DFMT, int U, class P, class W> __device__ __forceinline__ void dn_walk(float* terms, int dim, bool wr, int E, uint4 r4, Raw* w, P&& plan, const Q81* hq, u32 off, int lane, W&& weight) {   // w: the first expert's rows, already asked for; plan(g): its record
+     constexpr bool KQ = (DFMT == 12 || DFMT == 13);
+     constexpr int dstep = (DFMT == 12 ? 576 : DFMT == 13 ? 704 : 840);
+     constexpr int xoff_b = (DFMT == 14 ? 76 : 40);
+@@ -702,7 +702,7 @@ template <int DFMT, int U, class P, class W> __device__ __forceinline__ void dn_
+             if constexpr (KQ) f = fmaf(-e[u].ga, ms, f);
+             v[u] = f;
+         }
+-        float y = 0.f; if constexpr (U == 5) { y = v[4]; y += dx<1>(y); y += dx<2>(y); y += dx<4>(y); y += dx<8>(y); } const float z = t4s16(v, lane); ac[i >> 3] += (U == 5 && five ? y : z) * weight(i);
++        float y = 0.f; if constexpr (U == 5) { y = v[4]; y += dx<1>(y); y += dx<2>(y); y += dx<4>(y); y += dx<8>(y); } const float z = t4s16(v, lane); if (wr) terms[i * 64 + dim] = U == 5 && five ? y : z;
+         if (j < 0) break;
+         if (m) m &= m - 1;
+         else { m = mn & (mn - 1); ++g;
+@@ -812,60 +812,54 @@ LP_FN int ple_rows(LP_SIG) {
+     return -1;
+ }
+ // ---- conv, the q / k norms, the a / b rows, the recurrence, the output norm and its q8_1 image: one job a value head.
+-// The state in memory is the one of P kept tokens ago; since then S = e^C S0 + sum_s e^(C - C_s) k_s d_s (C: the summed log gates).  So a window only reads S0 (one pass, 2 T products), a kept token
+-// costs nothing but its place in the log, and the log is folded into the state once it holds more than LN tokens.
++// One sequential FP32 update per token (bitwise-identical RDNA2 fast path).
++// Save candidate (k, delta, decay) and replay only the accepted prefix before the next window or export.
+ template <int R0, int N> struct Rows {   // 16 rows whose k (q) values sit across the lanes of one register
+     __device__ static __forceinline__ void dot(const float* s, float k, float q, float& a, float& b) { a = fmaf(share<N>(k), s[R0 + N], a); b = fmaf(share<N>(q), s[R0 + N], b); if constexpr (N < 15) Rows<R0, N + 1>::dot(s, k, q, a, b); }
+     __device__ static __forceinline__ void add(float* s, float k, float d) { s[R0 + N] = fmaf(share<N>(k), d, s[R0 + N]); if constexpr (N < 15) Rows<R0, N + 1>::add(s, k, d); }
+ };
+ __device__ __forceinline__ float nexp(float x) { return __ocml_native_exp_f32(x); }
+-__device__ __forceinline__ void fold(float* s, const float* lg, const float* lc, int P, u32 head, int tid, float* lds) {   // s: 64 rows of (half, column)
+-    const u32 col = tid & 127, half = tid >> 7; const int lane = tid & 31; const float cv = ld<float>(lc, (head * LC + lane) * 4);
++__device__ __forceinline__ void advance_g(float* s, const float* key, int e, float decay, float delta) {
+ #pragma unroll
+-    for (int i = 0; i < LC; ++i) lds[i * 256 + tid] = ld<float>(lg, (head * LC * 256 + tid) * 4, i * 1024);
+-    lbar();
+-    const float c0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, cv), P - 1)), e0 = nexp(c0), wv = nexp(c0 - cv);
++    for (int j = 0; j < 4; ++j) {
++        const float k = key[e + 16 * j];
+ #pragma unroll
+-    for (int r = 0; r < 64; ++r) s[r] *= e0;
++        for (int h = 0; h < 16; ++h) {
++            const int r = 16 * j + h;
++            s[r] = fmaf(__builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, k), h)), delta, s[r] * decay);
++        }
++    }
++}
++__device__ __forceinline__ void fold(float* s, const float* lg, const float* lc, int P, u32 head, int tid, float* lds) {
++    const int e = (tid >> 7) * 64 + (tid & 15);
+ #pragma nounroll
+-    for (int i = 0; i < P; ++i) { const float* l = lds + i * 256; const float d = l[128 + col] * __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, wv), i)); const int e = half * 64 + (lane & 15); float k[4];
+-#pragma unroll
+-        for (int j = 0; j < 4; ++j) k[j] = l[e + 16 * j];
+-        Rows<0, 0>::add(s, k[0], d); Rows<16, 0>::add(s, k[1], d); Rows<32, 0>::add(s, k[2], d); Rows<48, 0>::add(s, k[3], d); }
++    for (int i = 0; i < P; ++i) {
++        lds[256 * i + tid] = ld<float>(lg, ((head * LC + i) * 256 + tid) * 4);
++        if (!tid) lds[256 * 8 + i] = ld<float>(lc, (head * LC + i) * 4);
++    }
++    lbar();
++#pragma nounroll
++    for (int i = 0; i < P; ++i)
++        advance_g(s, lds + 256 * i, e, lds[256 * 8 + i], lds[256 * i + 128 + (tid & 127)]);
++    lbar();
+ }
+ LP_FN int rec(LP_SIG) {
+     LP_PRO const int head = job0; const bool off = a.zh != nullptr;
+     constexpr int S = 128, HVN = 32, QK = 2048, C = 8192, RP = 64, NV = p2(2 * T);
+     const u32 col = tid & 127, half = tid >> 7, w4 = wave & 3, qh = STRATA_GDN_QH(head, 16, 32);
+-    float s[RP]; float *sp = a.state, *lg = a.lg, *lc = a.lgc; const u32 so = ((half * RP * HVN + head) * S + col) * 4, lo = (u32) head * LC * 1024, ho = ((head * 2 + half) * 4 + w4) * 4096 + lane * 16, ho2 = opq(ho + 2048); _Float16* sh = a.sh; uint4 hf[8];
+-#pragma unroll
+-    for (int k = 0; k < 8; ++k) hf[k] = ld<uint4>(sh, k < 4 ? ho : ho2, (k & 3) * 512);
++    float s[RP]; float *sp = a.state, *lg = a.lg, *lc = a.lgc; const u32 so = ((half * RP * HVN + head) * S + col) * 4, lo = (u32) head * LC * 1024;
+     const uint16_t* wr = half ? a.wb : a.wa; const u32 ao = head * 4096 + col * 32; const uint4 g0 = ld<uint4>(wr, ao), g1 = ld<uint4>(wr, ao, 16);
+     const u32 c1 = half ? QK + qh * S + col : qh * S + col, c2 = 2 * QK + head * S + col; const float *wc = a.wconv, *hi = a.hist; const float4 k1 = ld<float4>(wc, c1 * 16), k2 = ld<float4>(wc, c2 * 16);
+     float3 h1 = ld<float3>(hi, c1 * 12), h2 = ld<float3>(hi, c2 * 12);
+-    int P = (int) sld4(a.lgp).x; float pd[LN / 2]; float4 pk[LN / 8]; float cv = 0.f, c0 = 0.f;
+-    if (P > LN) {   // the log is full, or somebody else has changed the state (P = STALE: nothing to fold): the state itself, and its halfs anew
++    const int P = (int) sld4(a.lgp).x;
+ #pragma unroll
+-        for (int r = 0; r < RP; ++r) s[r] = ld<float>(sp, so + r * HVN * S * 4);
+-        if (P < STALE) { fold(s, lg, lc, P, head, tid, lds);
+-#pragma unroll
+-            for (int r = 0; r < RP; ++r) st(sp, so + r * HVN * S * 4, s[r]); }
+-#pragma unroll
+-        for (int k = 0; k < 8; ++k) { const float* f = s + 8 * k; auto two = [](float x, float y) { H2 h; h.x = (_Float16) x; h.y = (_Float16) y; return __builtin_bit_cast(u32, h); }; st(sh, (k < 4 ? ho : ho2) + (k & 3) * 512, make_uint4(two(f[0], f[1]), two(f[2], f[3]), two(f[4], f[5]), two(f[6], f[7]))); }
+-        P = 0;
+-#pragma unroll
+-        for (int i = 0; i < LN / 2; ++i) pd[i] = 0.f;
+-    } else {
+-#pragma unroll
+-        for (int k = 0; k < 8; ++k) { const u32 w[4] = {hf[k].x, hf[k].y, hf[k].z, hf[k].w};
+-#pragma unroll
+-            for (int i = 0; i < 4; ++i) { const H2 h = __builtin_bit_cast(H2, w[i]); s[8 * k + 2 * i] = (float) h.x; s[8 * k + 2 * i + 1] = (float) h.y; } }
+-#pragma unroll
+-        for (int i = 0; i < LN / 2; ++i) pd[i] = (int) half + 2 * i < P ? ld<float>(lg, lo + (half + 2 * i) * 1024 + 512 + col * 4) : 0.f;   // only the kept tokens' slots: a slot past P holds whatever an older window left there (a NaN there times its weight 0 is NaN: gibberish 2026-12-10)
+-#pragma unroll
+-        for (int i = 0; i < LN / 8; ++i) pk[i] = (int) wave + 8 * i < P ? ld<float4>(lg, lo + (wave + 8 * i) * 1024 + lane * 16) : make_float4(0.f, 0.f, 0.f, 0.f);
+-        cv = ld<float>(lc, (head * LC + lane) * 4); if (P > 0) c0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, cv), P - 1)); }
++    for (int j = 0; j < 64; ++j) s[j] = ld<float>(sp, so + j * HVN * S * 4);
+     LP_GATE
++    if (P > 0 && P < STALE) {
++        fold(s, lg, lc, P, head, tid, lds);
++#pragma unroll
++        for (int j = 0; j < 64; ++j) st(sp, so + j * HVN * S * 4, s[j]);
++    }
+     // a token's LDS: q, k, v, z (128 each), both halves' sums for the delta and for the output (4 x 128), 8 + 8 wave sums, 4 norm sums, the log gate, beta; then W[slot][2 T]
+     constexpr int L = 8 * S + 22; float* W = lds + L * T; const float *qk = a.qkv, *zp = a.z, *mp = a.mixed;
+ #pragma nounroll
+@@ -883,44 +877,55 @@ LP_FN int rec(LP_SIG) {
+         if (tid == (int) t) { const float* g = l + 8 * S + 8; const float v = g[0] + g[1] + g[2] + g[3] + ld<float>(a.dt, head * 4); l[8 * S + 20] = (v > 20.0f ? v : log1pf(__expf(v))) * ld<float>(a.ssa, head * 4); l[8 * S + 21] = nsig(g[4] + g[5] + g[6] + g[7]); }
+     }
+     lbar();
+-    // every slot's key against every token's k and q: one wave a slot
+-    float ct[T], lt = 0.f, lj = 0.f; { float c = c0;
+-#pragma unroll
+-        for (int t = 0; t < T; ++t) { c += lds[t * L + 8 * S + 20]; ct[t] = c; if ((lane >> 1) == t) lt = c; if (wave == t) lj = c; } }
+-    const float4* lf = reinterpret_cast<const float4*>(lds);
+-    auto key = [&](int slot, float4 k, float cs) { float v[NV];
+-#pragma unroll
+-        for (int t = 0; t < NV / 2; ++t) { v[2 * t] = v[2 * t + 1] = 0.f; if (t < T) { const float* l = lds + t * L + lane * 4; v[2 * t] = k.x * l[S] + k.y * l[S + 1] + k.z * l[S + 2] + k.w * l[S + 3]; v[2 * t + 1] = k.x * l[0] + k.y * l[1] + k.z * l[2] + k.w * l[3]; } }
+-        const float r = tsum<NV>(v, lane); if (lane < 2 * T) W[slot * 2 * T + lane] = r * nexp(lt - cs); };
+-#pragma nounroll
+-    for (int i = 0; i < LN / 8; ++i) { const int sl = wave + 8 * i; if (sl < P) { const float4 k = i == 0 ? pk[0] : i == 1 ? pk[1] : pk[2]; key(sl, k, __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, cv), sl))); } else if (lane < 2 * T) W[sl * 2 * T + lane] = 0.f; }
+-    if (wave < T) { const float* l = lds + wave * L + S + lane * 4; key(LN + wave, make_float4(l[0], l[1], l[2], l[3]), lj); }
+-    lbar(); (void) lf;
+-    // the state's and the log's share of S^T k and S^T q
++    const int e = half * 64 + (lane & 15);
+ #pragma nounroll
+     for (int t = 0; t < T; ++t) {
+-        float* l = lds + t * L; float k[4], q[4], x = 0.f, y = 0.f; const int e = half * RP + (lane & 15);
++        float* l = lds + t * L;
++        const float decay = nexp(l[8 * S + 20]);
++        float k[4], q[4];
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) { k[j] = l[S + e + 16 * j]; q[j] = l[e + 16 * j]; }
+-        Rows<0, 0>::dot(s, k[0], q[0], x, y); Rows<16, 0>::dot(s, k[1], q[1], x, y); Rows<32, 0>::dot(s, k[2], q[2], x, y); Rows<48, 0>::dot(s, k[3], q[3], x, y);
+-        c0 += l[8 * S + 20]; const float et = nexp(c0), *w = W + half * 2 * T + 2 * t; x *= et; y *= et;
++        float x = 0.f;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++#pragma unroll
++            for (int h = 0; h < 16; ++h) {
++                const int r = 16 * j + h;
++                const float sr = s[r] * decay;
++                s[r] = sr;
++                x = fmaf(sr, __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, k[j]), h)), x);
++            }
++        }
++        l[(4 + half) * S + col] = x;
++        lbar();
++        const float delta = (l[2 * S + col] - (l[4 * S + col] + l[5 * S + col])) * l[8 * S + 21];
++        float y = 0.f;
+ #pragma unroll
+-        for (int i = 0; i < LN / 2; ++i) { x = fmaf(w[i * 4 * T], pd[i], x); y = fmaf(w[i * 4 * T + 1], pd[i], y); }
+-        l[(4 + half) * S + col] = x; l[(6 + half) * S + col] = y;
++        for (int j = 0; j < 4; ++j) {
++#pragma unroll
++            for (int h = 0; h < 16; ++h) {
++                const int r = 16 * j + h;
++                const float sv = fmaf(__builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, k[j]), h)), delta, s[r]);
++                s[r] = sv;
++                y = fmaf(sv, __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, q[j]), h)), y);
++            }
++        }
++        l[(6 + half) * S + col] = y;
++        if (!half) st(lg, lo + t * 1024 + 512 + col * 4, delta);
++        else st(lg, lo + t * 1024 + col * 4, l[S + col]);
++        if (!tid) st(lc, (head * LC + t) * 4, decay);
+     }
+     lbar();
+-    // the window's own tokens, one after the other: a column needs no other column
+-    if (half == 0) { float dw[T];
++    if (!half) {
+ #pragma unroll
+         for (int t = 0; t < T; ++t) {
+-            float* l = lds + t * L; float x = l[4 * S + col] + l[5 * S + col], y = l[6 * S + col] + l[7 * S + col];
+-#pragma unroll
+-            for (int j = 0; j < t; ++j) { const float* w = W + (LN + j) * 2 * T + 2 * t; x = fmaf(w[0], dw[j], x); y = fmaf(w[1], dw[j], y); }
+-            const float d = (l[2 * S + col] - x) * l[8 * S + 21]; dw[t] = d; y = fmaf(W[(LN + t) * 2 * T + 2 * t + 1], d, y) * 0.08838834764831845f; st(lg, lo + (P + t) * 1024 + 512 + col * 4, d);
+-            l[4 * S + col] = y; const float n = ws32(y * y); if (lane == 0) l[8 * S + 16 + w4] = n; }
+-    } else
+-#pragma unroll
+-        for (int t = 0; t < T; ++t) { st(lg, lo + (P + t) * 1024 + col * 4, lds[t * L + S + col]); if (col == t) st(lc, (head * LC + P + t) * 4, ct[t]); }
++            float* l = lds + t * L;
++            const float y = (l[6 * S + col] + l[7 * S + col]) * 0.08838834764831845f;
++            l[4 * S + col] = y;
++            const float norm = ws32(y * y);
++            if (!lane) l[8 * S + 16 + w4] = norm;
++        }
++    }
+     lbar();
+     const float gm = ld<float>(a.gamma, col * 4); Q81* yq = a.yq;
+     if (off) { wait_z(run, a, tid, lds_); constexpr int M = (T + 1) / 2; const _Float16* zh = a.zh; _Float16 zq[M];
+@@ -1286,16 +1291,21 @@ LP_FN int bell(LP_SIG) {
+             unsigned long long m = 0; bool first = false;
+             if (i < n) { m = occ[e * 2] | (unsigned long long) occ[e * 2 + 1] << 32; const bool own = (pt.x | pt.y) != 0; first = __builtin_ctzll(m) == i && own; if (first || !own) (void) __hip_atomic_fetch_or(led + (first ? 0 : 2) + (i >> 5), 1u << (i & 31), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); if (first && rm) (void) __hip_atomic_fetch_or(led + 4 + (i >> 5), 1u << (i & 31), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP); }
+             lbar(); if (go) LP_T(3)
+-            const unsigned long long L = led[0] | (unsigned long long) led[1] << 32, LR = led[4] | (unsigned long long) led[5] << 32; const int E = __builtin_popcountll(L), nr = __builtin_popcountll(LR); uint4 rc = make_uint4(0, 0, 0, 0); int at = 0, k0 = 0, c = 0;
++            const unsigned long long L = led[0] | (unsigned long long) led[1] << 32, LR = led[4] | (unsigned long long) led[5] << 32; const int E = __builtin_popcountll(L), nr = __builtin_popcountll(LR); uint4 rc = make_uint4(0, 0, 0, 0); int at = 0, k0 = 0, c = 0, ordinal = 0;
+             if (go && fsl && rfl(nr)) {   // experts in host memory: each gets a free slot of this card while there are any, comes over (fetch) while the others are computed, and goes last
+                 if (i == 0) { const u32 bd = a.rt_band; u32* rc_p = bd == 0u ? &run.ctl[P_RTC].next : bd == 1u ? &run.ctl[P_RTC].done : bd == 2u ? &run.ctl[P_RTC].J : &run.ctl[P_RTC].pad[0]; led[6] = __hip_atomic_fetch_add(rc_p, (u32) nr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT); }
+                 lbar(); k0 = rfl((int) led[6]); lbar(); const int cap = rfl((int) fl[128]) > 63 ? 63 : rfl((int) fl[128]); c = cap - k0; c = c < 0 ? 0 : c > nr ? nr : c; }
+-            if (first) { const unsigned long long bl = (1ull << i) - 1; const int ir = __builtin_popcountll(LR & bl), ot = __builtin_popcountll(L & bl);
++            if (first) { const unsigned long long bl = (1ull << i) - 1; const int ir = __builtin_popcountll(LR & bl), ot = __builtin_popcountll(L & bl); ordinal = ot;
+                 if (rm && ir < c) { const int k = k0 + ir; at = E - c + ir; rc = make_uint4(fl[k], fl[64 + k], (u32) m, (u32) (m >> 32)); a.rec[65 + ir] = make_uint4(pt.x & ~1u, pt.y, rc.x, rc.y); a.rtl[k] = 0x80000000u | (u32) (step >> 5) << 8 | (u32) e; }
+                 else { at = ot - (ir < c ? ir : c); rc = make_uint4(pt.x & ~1u, pt.y, (u32) m, (u32) (m >> 32)); } }
+             uint2 hl = make_uint2(0, 0); if (lp && i < T) { const u32 b = (u32) ((led[2] | (unsigned long long) led[3] << 32) >> (8 * i)) & 255u, l = b ? i * 8 + __builtin_ctz(b) : 0xffffffffu; hl = make_uint2(l, b ? __float_as_uint(sw[l]) : 0u); }   // the other card sums a token's picks into the first one's row
+             if (go) {
+-                if (i < n) { a.w[i] = sw[i]; if (!lp && a.hlog) a.hlog[i] = e; } if (first) a.rec[at] = rc; if (lp && i < T) a.hl[i] = hl; if (i == 0) { a.rec[64] = make_uint4(E, c, led[2], led[3]); *(volatile u32*) &gu->pad[0] = c; }
++                if (i < n) { a.w[i] = sw[i]; if (!lp && a.hlog) a.hlog[i] = e; } if (first) {
++                    a.rec[at] = rc;
++                    // 65..128 reserved for fetch. Publish the same resolved address
++                    // in first-occurrence order for Down whenever RT moves experts.
++                    if (c) a.rec[129 + ordinal] = rc;
++                } if (lp && i < T) a.hl[i] = hl; if (i == 0) { a.rec[64] = make_uint4(E, c, led[2], led[3]); *(volatile u32*) &gu->pad[0] = c; }
+                 sbar(); if (i == 0) *(volatile u32*) &gu->J = SHJ + (c && !(rfl(s_) & CREW) ? 4 : 0) + 8 * E;   // opens the routed jobs (and 4 fetch jobs in single-card RT)
+                 LP_T(4) return -1; }
+         }
+@@ -1385,13 +1395,13 @@ LP_FN int down(LP_SIG) {
+     const u32 off = (u32) a.down_off + row * (2u * dbb) + sb * dbb; uint4 r4 = make_uint4(0, 0, 0, 0); Raw w[U];
+     if (fr) fetched(run, step + P_FE - P_DN, 2 * fr, tid);
+     if (E) {
+-        r4 = rfl4(ld<uint4>(a.rec, 0));
++        r4 = rfl4(ld<uint4>(a.rec + (fr ? 129 : 0), 0));
+         const uint8_t* p = (const uint8_t*) (r4.x | (unsigned long long) r4.y << 32);
+         if (df == 12u) { for (int u = 0; u < U; ++u) w[u] = get<12>(p, off, sub, u * 576); }
+         else if (df == 13u) { for (int u = 0; u < U; ++u) w[u] = get<13>(p, off, sub, u * 704); }
+         else { for (int u = 0; u < U; ++u) w[u] = get<14>(p, off, sub, u * 840); }
+     }
+-    if (tid < 65) lr[tid] = ld<uint4>(a.rec, tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
++    if (tid < E) lr[tid] = ld<uint4>(a.rec + (fr ? 129 : 0), tid * 16); if (tid < 8 * T) lw[4 + tid] = ld<float>(a.w, tid * 4); const Q81 *hs = a.hqs, *hq = a.hq; const float* sg = a.sg;
+     LP_GATE
+ #pragma nounroll
+     for (int t = 0; t < T; ++t) {
+@@ -1404,9 +1414,29 @@ LP_FN int down(LP_SIG) {
+         ac[t] = t4s16(v, lane); }
+     lbar();
+     if (E) {
+-        if (df == 12u) dn_walk<12, U>(ac, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
+-        else if (df == 13u) dn_walk<13, U>(ac, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
+-        else dn_walk<14, U>(ac, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
++        // Preserve grouped expert loads, reduce by each token's route rank.
++        // A single writer owns dim throughout. The plan ends before word 1024.
++        float* terms = lds + 1024;
++        static_assert(1024 + 8 * T * 64 <= ZW - 8);
++        if (wr) {
++#pragma nounroll
++            for (int i=0;i<8*T;++i) terms[i*64+dim]=0.f;
++        }
++        if (df == 12u) dn_walk<12, U>(terms, dim, wr, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
++        else if (df == 13u) dn_walk<13, U>(terms, dim, wr, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
++        else dn_walk<14, U>(terms, dim, wr, E, r4, w, [&](int g) { return rfl4(lr[g]); }, hq, off, lane, [&](int i) { return lw[4 + i]; });
++        if (wr) {
++#pragma nounroll
++            for (int t=0;t<T;++t) {
++                float sum=ac[t];
++#pragma unroll
++                for (int h=0;h<8;++h) {
++                    const int i=t*8+h;
++                    sum=fmaf(terms[i*64+dim],lw[4+i],sum);
++                }
++                ac[t]=sum;
++            }
++        }
+     }
+ #pragma nounroll
+     for (int t = 0; t < T; ++t) { const float y = ac[t]; if (wr) lds[t * 64 + dim] = y; }
+@@ -1598,7 +1628,7 @@ __global__ void __launch_bounds__(256) fold_kernel(const Args* tab, const int* l
+ __global__ void ple_fold(const Args* tab, const int* lgp) {   // the last 9 value rows, by their factors and weights, into the engine's history: 4 x 8 groups a row
+     const Args& a = tab[1]; if (a.pcw == nullptr || lgp[0] >= STALE) return; const int c = blockIdx.x * 256 + threadIdx.x, row = blockIdx.y, r = (lgp[1] - 9 + row) & 31;
+     a.phist[(size_t) c * 9 + row] = a.pring[(size_t) r * 2048 + (c & 2047)] * a.pcg[r * 4 + (c >> 11)] * a.pgc[c]; }
+-__global__ void log_count(int* lgp, const int* keep) { const int P = *lgp; *lgp = keep ? (P > LN ? 0 : P) + *keep : STALE; if (keep && *keep > 0) lgp[1] = keep[2] + *keep; }   // lgp[1]: the next position.   // (after a fold from outside the state may change: the next window makes its halfs anew)
++__global__ void log_count(int* lgp, const int* keep) { *lgp = keep ? *keep : STALE; if (keep && *keep > 0) lgp[1] = keep[2] + *keep; }   // lgp[1]: the next position.   // (after a fold from outside the state may change: the next window makes its halfs anew)
+ __global__ void __launch_bounds__(256) to_i8(const uint16_t* w, int8_t* q, float* s) {   // bf16 rows of 2048 as int8 codes and a scale: one group a row
+     __shared__ float mx[8]; const int tid = threadIdx.x, r = blockIdx.x; const uint16_t* p = w + (size_t) r * 2048 + tid * 8; float v[8], m = 0.f;
+     for (int k = 0; k < 8; ++k) { v[k] = __uint_as_float((u32) p[k] << 16); m = fmaxf(m, fabsf(v[k])); }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index e3200c867..45aa3d24b 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -19374,6 +19374,25 @@ int main(int argc, char** argv) {
+                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
+                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
+             }
++            // Optional request-local history for greedy DFlash2. Keep suffix
++            // selection and within-request acceptance updates. Leave explicit
++            // file calibration, sampling, batch mode and the shared policy alone.
++            static const bool local_df2 = [] {
++                const char* v = std::getenv("STRATA_R512D_LOCAL");
++                return v && std::strcmp(v, "1") == 0;
++            }();
++            std::unique_ptr<strata::spec::DraftPolicy> local_policy;
++            if (local_df2 && req_df2 && req_temperature == 0.0f && !req_prefill_only &&
++                o.batch == 0 && o.draft_costs.empty() && !dc_learning && !dc_calib) {
++                local_policy = std::make_unique<strata::spec::DraftPolicy>(S);
++                if (!local_policy->fixed()) local_policy->set_fixed_costs(nullptr, 0);
++                static const bool noted = [] {
++                    std::fprintf(stderr, "strata serve: request-local greedy DF2 policy active (fixed costs)\n");
++                    return true;
++                }();
++                (void) noted;
++            }
++            auto& req_policy = local_policy ? *local_policy : policy;
+             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
+                 std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
+                 continue;
+@@ -20802,7 +20821,7 @@ int main(int argc, char** argv) {
+                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
+                     // one whose graph finds no VRAM is dropped as in decode
+                     if (o.lookup_max_t > 0) {
+-                        T = graph_fits(policy.fit(T));
++                        T = graph_fits(req_policy.fit(T));
+                         if (T < 0) { e = err; return false; }
+                     }
+                     for (int t = 0; t < T; ++t) {
+@@ -22044,7 +22063,7 @@ int main(int argc, char** argv) {
+             }
+             // This request's source planner: the live policy at its start, then only committed outcomes (no round
+             // times, no rows past the accepted ones: their Philox counters are drawn again by the next rounds).
+-            auto source_policy = policy;
++            auto source_policy = req_policy;
+             strata::core::MtpDrafter::DraftResult generation;
+             strata::core::gated::Packet proposal; // immutable through the synchronous verifier call
+             bool first_window = true;
+@@ -22446,7 +22465,7 @@ int main(int argc, char** argv) {
+                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
+                     const int match = sfx.last_match();
+                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
+-                    const strata::spec::DraftPolicy::Pick pk = policy.choose(w.T, std::min(k, S - 1), match);
++                    const strata::spec::DraftPolicy::Pick pk = req_policy.choose(w.T, std::min(k, S - 1), match);
+                     if (!pk.lookup) return;
+                     w.T = pk.t;
+                     for (int i = 1; i < w.T; ++i) {
+@@ -22817,7 +22836,7 @@ int main(int argc, char** argv) {
+                         const int c = A.spec ? 1 : 0;
+                         // (a lookup's continuation is a lookup window too: its drafts are the suffix drafter's)
+                         if (A.sfx || A.lk) { ++sfx_windows; sfx_drafts += A.T - 1; sfx_ok += a; }
+-                        if (A.seq > 0 && !last) policy.observe(A.sfx || A.lk, A.T, a, A.sfx_match, now - last_verdict);
++                        if (A.seq > 0 && !last) req_policy.observe(A.sfx || A.lk, A.T, a, A.sfx_match, now - last_verdict);
+                         cls_ms[c] += now - last_verdict;
+                         cls_tok[c] += a + 1;
+                         cls_n[c] += 1;
+@@ -23035,7 +23054,7 @@ int main(int argc, char** argv) {
+             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
+             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                 int T = 1;
+-                policy.set_context(p);
++                req_policy.set_context(p);
+                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
+                 bool from_sfx = false;
+                 int sfx_pad = 0;      // a learning stretch's lookup window longer than the proposal: the filler rows (DraftPolicy::Pick::pad)
+@@ -23047,7 +23066,7 @@ int main(int argc, char** argv) {
+                     df2_deferred = false;
+                     const int kd = sfx.propose(S_look - 1, sbuf.data());
+                     const int md = sfx.last_match();
+-                    const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
++                    const strata::spec::DraftPolicy::Pick pk = kd > 0 ? req_policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
+                     if (kd > 0 && pk.lookup) {
+                         dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
+                         if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+@@ -23097,7 +23116,7 @@ int main(int argc, char** argv) {
+                             // a learning stretch may run a longer window than the proposal to time that size: the extra rows repeat the proposal's last
+                             // token, which the verifier rejects (a deterministic proposal only: a probabilistic window keeps its own draws)
+                             const strata::spec::DraftPolicy::Pick pk = probabilistic
+-                                ? source_policy.choose(S_mtp, k, sfx_match) : policy.choose(T, k, sfx_match, dc_learning ? S_look - 1 : 0);
++                                ? source_policy.choose(S_mtp, k, sfx_match) : req_policy.choose(T, k, sfx_match, dc_learning ? S_look - 1 : 0);
+                             if (pk.lookup && !trace_nopick && pk.t - 1 <= (int) sbuf.size()) {
+                                 T = pk.t; from_sfx = true;
+                                 if (pk.pad > 0) {
+@@ -23113,7 +23132,7 @@ int main(int argc, char** argv) {
+                         } else if (k == 0 && dc_learning && draft_on && !probabilistic && !trace_nopick) {
+                             // no proposal at all: a learning stretch may still time a lookup-type window size (every row after the first is filler,
+                             // the MTP's own first guess repeated; the verifier rejects them), so that sizes only lookups reach get measured
+-                            const int s = policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
++                            const int s = req_policy.explore_lookup(std::min<int>(S_look, (int) sbuf.size() + 1));
+                             if (s > 0) {
+                                 T = s; from_sfx = true; sfx_pad = s - 1; sfx_match = 0;
+                                 for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
+@@ -23149,7 +23168,7 @@ int main(int argc, char** argv) {
+                     if (chain_n > 0 && !chain_fixed) {
+                         double p_mtp = 1.0;
+                         for (int i = 0; i < T - 1; ++i) p_mtp *= dprob[(size_t) i];
+-                        chain_n = policy.chain(T, p_mtp, chain_n, cm);
++                        chain_n = req_policy.chain(T, p_mtp, chain_n, cm);
+                     }
+                     if (chain_n > 0 && o.lookup_max_t > 0) {
+                         const int t = graph_fits(T + chain_n);
+@@ -23162,7 +23181,7 @@ int main(int argc, char** argv) {
+                 // a deterministic window only, and only the learning stretch (DraftPolicy::explore_window)
+                 bool win_forced = false;
+                 if (dc_learning && draft_on && !first_window && !merged && !from_sfx && chain_n == 0 && !gated_proposal && !(use_mtp && !req_df2 && mtp.prob())) {
+-                    const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
++                    const int sx = req_policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
+                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
+                 }
+                 const int T_mtp = T;
+@@ -23577,15 +23596,15 @@ int main(int argc, char** argv) {
+                     std::fprintf(df2_trace, "\n");
+                     tr_k = 0;
+                 }
+-                if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
+-                if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
++                if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) req_policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
++                if (dc_learning || dc_calib) req_policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
+                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
+-                    policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
++                    req_policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                 else if (timed_round && !eos && chain_n == 0)
+-                    policy.observe(from_sfx, T, a, sfx_match,
++                    req_policy.observe(from_sfx, T, a, sfx_match,
+                                    std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                 else if (timed_round && !eos)   // a chained window: its MTP part, its chain, its cost
+-                    policy.observe_chain(T_mtp, chain_n, a, cm,
++                    req_policy.observe_chain(T_mtp, chain_n, a, cm,
+                                          std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                 if (eos) { finish = "stop"; break; }
+                 if (stop_req.load()) { finish = "cancel"; break; }
