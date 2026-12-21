@@ -50,7 +50,9 @@
     "STRATA_FN_IQ3S_AUTO": "1",
     "STRATA_FUSE_CONVAB": "1",
     "STRATA_R57_KEEP": "2",
-    "STRATA_R512D_LOCAL": "1"
+    "STRATA_R512D_LOCAL": "1",
+    "STRATA_PARK_DIR": "E:\\Strata\\0225\\park-cache-125b",
+    "STRATA_PARK_RAMLIKE": "1"
   },
   "reasoning_budget_tokens": 0,
   "reasoning_loop_recovery": "stop",

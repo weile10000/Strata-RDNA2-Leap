@@ -55,6 +55,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 import urllib.request
 import uuid
@@ -400,6 +401,7 @@ from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
+from serve import park_keeper  # noqa: E402
 from serve import images as images_api  # noqa: E402
 
 
@@ -950,7 +952,15 @@ class StrataEngine:
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
+        if env:
+            if not self.PARK_DIR and env.get("STRATA_PARK_DIR"):
+                self.PARK_DIR = str(env["STRATA_PARK_DIR"]).strip()
+            if not self.PARK_RAMLIKE and str(env.get("STRATA_PARK_RAMLIKE", "")).strip() == "1" and os.name == "nt":
+                self.PARK_RAMLIKE = True
         if lazy:
+            if self.PARK_DIR:   # #3957: park_from_disk() runs at the end of an eager start only
+                print("[strata] parked conversations: STRATA_PARK_DIR is set, but this engine starts lazily, so the "
+                      "folder is not loaded (only an eager start loads it)", flush=True)
             return
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
         self.log = appendlog.open_append(log) if log else subprocess.DEVNULL      # #5175: the engine writes through this handle
@@ -1184,6 +1194,7 @@ class StrataEngine:
         self.wlock = threading.Lock()                   # stdin writes from several request threads
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
+        self.park_from_disk()                           # #3957 STRATA_PARK_DIR: the conversations parked last stop
 
     def _update_info(self, line):
         fields = {}
@@ -1372,8 +1383,99 @@ class StrataEngine:
 
     def unload(self):
         """Release GPU/RAM between requests, retaining the spawn config for automatic reloading."""
+        self.park_to_disk()
         self.close()
         self.unloaded = True
+
+    # #3957 STRATA_PARK_DIR: parked conversations saved at graceful stop/unload and loaded at next start
+    PARK_DIR = os.environ.get("STRATA_PARK_DIR", "").strip()
+    PARK_RAMLIKE = os.environ.get("STRATA_PARK_RAMLIKE", "").strip() == "1" and os.name == "nt"
+
+    def _park_max_age_s(self) -> float:
+        try:
+            return max(0.0, float(os.environ.get("STRATA_PARK_MAX_AGE_H", "48") or 48)) * 3600
+        except ValueError:
+            return 48 * 3600.0
+
+    def park_known(self) -> bool:
+        level = self.info.get("park_files")
+        need = 2 if self.PARK_RAMLIKE else 1
+        if isinstance(level, int) and level >= need:
+            return True
+        if self.PARK_DIR and not self.__dict__.get("_park_said"):
+            self.__dict__["_park_said"] = True
+            print("[strata] STRATA_PARK_DIR is set but this engine does not save parked conversations"
+                  f"{' in RAM (STRATA_PARK_RAMLIKE)' if self.PARK_RAMLIKE else ''}: they are not kept over a restart",
+                  flush=True)
+        return False
+
+    def park_to_disk(self):
+        if not self.PARK_DIR or self.batch or not self.alive() or not self.park_known():
+            return
+        try:
+            r = self.session_file("parksave", self.PARK_DIR)
+            where = "RAM (named sections)" if self.PARK_RAMLIKE else self.PARK_DIR
+            print(f"[strata] parked conversations saved: {r['tokens']} kept ({r['bytes'] / 1e9:.2f} GB written now) "
+                  f"in {where}, {r['ms'] / 1000:.1f} s", flush=True)
+        except Exception as e:
+            print(f"[strata] parked conversations not saved: {e}", flush=True)
+            return
+        if self.PARK_RAMLIKE:
+            self._park_keep_bounded(r["tokens"])
+
+    def _park_keep_bounded(self, conversations: int) -> None:
+        limit = park_keeper.spawn_wait_s() + 15.0
+        th = threading.Thread(target=self._park_keep, args=(conversations,), name="park-keep", daemon=True)
+        th.start()
+        th.join(limit)
+        if th.is_alive():
+            frame = sys._current_frames().get(th.ident)
+            where = "".join(traceback.format_stack(frame)[-5:]).rstrip() if frame is not None else "(no frame)"
+            print(f"[strata] parked conversations not kept in RAM: the hand-over to the keeper is still running after "
+                  f"{limit:.0f} s; the stop goes on.  It was in:\n{where}", flush=True)
+
+    def _park_keep(self, conversations: int) -> None:
+        if not conversations:
+            park_keeper.release(self.PARK_DIR)
+            return
+        try:
+            t0 = time.monotonic()
+            doc = park_keeper.spawn(self.PARK_DIR, self._park_max_age_s())
+            missing = doc.get("missing") or []
+            print(f"[strata] parked conversations kept in RAM by keeper PID {doc['pid']}: {doc['sections']} sections, "
+                  f"{doc['bytes'] / 1e9:.2f} GB ({time.monotonic() - t0:.1f} s; released at the next start or after "
+                  f"{self._park_max_age_s() / 3600:.0f} h){'; MISSING ' + ', '.join(missing) if missing else ''}",
+                  flush=True)
+        except Exception as e:
+            print(f"[strata] parked conversations not kept in RAM: {e}", flush=True)
+
+    def park_from_disk(self):
+        if not self.PARK_DIR or self.batch or not self.alive() or not self.park_known():
+            return
+        keeper = None
+        if self.PARK_RAMLIKE:
+            keeper = park_keeper.status(self.PARK_DIR)
+            if keeper is None:
+                manifest = os.path.join(self.PARK_DIR, park_keeper.MANIFEST)
+                if os.path.exists(manifest):
+                    print("[strata] parked conversations: no keeper holds them any more (a reboot, or aged out); "
+                          "nothing to load", flush=True)
+                    try:
+                        os.remove(manifest)
+                    except OSError:
+                        pass
+                return
+        elif not os.path.exists(os.path.join(self.PARK_DIR, "park.manifest")):
+            return
+        try:
+            r = self.session_file("parkload", self.PARK_DIR)
+            where = f"RAM (keeper PID {keeper['pid']})" if keeper else self.PARK_DIR
+            print(f"[strata] parked conversations loaded: {r['tokens']} ({r['bytes'] / 1e9:.2f} GB) from "
+                  f"{where}, {r['ms'] / 1000:.1f} s", flush=True)
+        except Exception as e:
+            print(f"[strata] parked conversations not loaded: {e}", flush=True)
+        if keeper is not None:
+            park_keeper.release(self.PARK_DIR)
 
     RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
 
@@ -3233,16 +3335,17 @@ class StrataEngine:
         a step that blocks in one call (a flush, the device transfer): until the next line the wait is that step's
         explicit allowance (at most SESSION_WAIT_MAX_S) when it is longer than engine_silence_s - no more, so a step
         that never ends is still ended."""
-        if action not in ("save", "restore") or any(c in path for c in "\r\n\0"):
+        commands = {"save": "SAVE", "restore": "RESTORE", "parksave": "PARKSAVE", "parkload": "PARKLOAD"}
+        if action not in commands or any(c in path for c in "\r\n\0"):
             raise ValueError("invalid session command")
         try:
-            self.proc.stdin.write(f"{'SAVE' if action == 'save' else 'RESTORE'} {path}\n")
+            self.proc.stdin.write(f"{commands[action]} {path}\n")
             self.proc.stdin.flush()
         except OSError:
             raise self._engine_died() from None
         silence = float(self.silence_s or 0)
         heard = time.monotonic()
-        want = "SAVED" if action == "save" else "RESTORED"
+        want = "SAVED" if action in ("save", "parksave") else "RESTORED"
 
         def out_of_step(line: str) -> EngineDied:
             self.ended = True                               # not alive from now: the next request restarts it
@@ -5592,6 +5695,19 @@ class Service:
             if counted:
                 with self.status_lock:
                     self.status["queued"] -= 1
+
+    def park_at_exit(self):
+        """#3957 STRATA_PARK_DIR: save parked conversations before the server ends the engine at a clean stop."""
+        park = getattr(self.engine, "park_to_disk", None)
+        if park is None or not getattr(self.engine, "PARK_DIR", ""):
+            return
+        if not self.fifo.acquire(timeout=1.0):
+            print("[strata] parked conversations not saved: a request is still running", flush=True)
+            return
+        try:
+            park()
+        finally:
+            self.fifo.release()
 
     UNLOAD_WAIT_S = 300.0       # #1997: POST /unload?wait=1 waits this long for the running turn (wait=<s> to choose)
 
@@ -9641,6 +9757,10 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
     and CPU cores, started together; the ReplicaEngine in front spreads the requests."""
     from serve import replicas as rp
     n = len(groups)
+    if StrataEngine.PARK_DIR:
+        print("[strata] STRATA_PARK_DIR is not used with replicas: the parked conversations are not kept over a "
+              "restart", flush=True)
+        StrataEngine.PARK_DIR = ""
     cpus = rp.cpu_sets(n, cfg.get("replica_cpus") is not False)
     print(f"[strata] {n} replicas on the cards {' | '.join(','.join(map(str, g)) for g in groups)}"
           f"{' (own CPU cores each)' if cpus else ''}: requests go to the least busy one, a conversation back to its own",
@@ -10698,8 +10818,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
             # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
             svc.begin_drain()
-        closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
+        closers =[httpd.shutdown, svc.park_at_exit, getattr(engine, "close", None),
+                   vision.shutdown if vision else None, hub.close if hub is not None else None]
         try:
             for close in filter(None, closers):
                 try:
