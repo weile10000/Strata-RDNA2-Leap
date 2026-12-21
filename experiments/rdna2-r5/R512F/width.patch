@@ -1,0 +1,34 @@
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -20618,6 +20618,13 @@
+             // read batched and its header still goes through the windows.  Picture rows need the batched path.
+             // STRATA_CKPT_REREAD compares a restored checkpoint with a batched re-read, so it keeps every read batched.
+             static const bool no_short = std::getenv("STRATA_CKPT_REREAD") != nullptr;
++            // HTTP diagnostic only. Sequential, one schedule entry per request.
++            static int width_index=-1;
++            ++width_index;
++            const char* schedule=std::getenv("STRATA_R512F_WIDTH");
++            const char control=schedule && width_index<(int)std::strlen(schedule)?schedule[width_index]:'0';
++            const bool force32=control>='a' && control<='h';
++            const int width_cap=force32?control-'a'+1:control>='1' && control<='8'?control-'0':0;
+             int64_t req_short_read = o.short_read;   // STRATA_PIPELINE_SWITCH may set it per request (short_read=)
+             if (short_read_off_once) {   // #3465: the request after non-finite logits in a prompt window
+                 short_read_off_once = false;
+@@ -20819,6 +20826,7 @@
+                     if (stop_req.load()) { e = "cancelled"; return false; }
+                     pp_exact = false;   // until this window and the drafter's rows are in
+                     int T = (int) std::min<int64_t>(S, b - q);
++                    if (width_cap) T=std::min(T,width_cap);
+                     static const int precision = [] {
+                         const char* v = std::getenv("STRATA_R511_GDN");
+                         return v && !std::strcmp(v, "all") ? 1 : v && !std::strcmp(v, "later") ? 2 : 0;
+@@ -20840,7 +20848,8 @@
+                     const bool ok_short = [&] {
+                         bool& flag = strata::core::short_gdn_fp32;
+                         struct Restore { bool& dst; bool old; ~Restore() { dst = old; } } restore{flag, flag};
+-                        flag = precision == 1 || (precision == 2 && q > a);
++                        flag = width_cap ? force32 : precision == 1 || (precision == 2 && q > a);
++                        if(width_cap) std::fprintf(stderr,"widthF %d %c %lld %d %d\n",width_index,control,(long long)q,T,int(flag));
+                         return ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e);
+                     }();
+                     if (!ok_short || drive.d.failed) {
