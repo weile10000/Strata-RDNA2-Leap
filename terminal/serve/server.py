@@ -10567,7 +10567,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         raise SystemExit('[strata] config "hyphen_chain_chars" must be a whole number of characters (0 turns it off), '
                          "got %r" % (hc,))
     svc.hyphen_chain_chars = hc
-    deg = cfg.get("reasoning_degeneracy", "off")             # #5218: off | report (log only) | wrap
+    deg = cfg.get("reasoning_degeneracy", "wrap")            # #5218: off | report (log only) | wrap (default on)
     if deg not in ("off", "report", "wrap"):
         raise SystemExit('[strata] config "reasoning_degeneracy" must be "off", "report" or "wrap", got %r' % (deg,))
     svc.reasoning_degeneracy = deg

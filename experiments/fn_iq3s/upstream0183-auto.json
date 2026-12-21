@@ -53,5 +53,6 @@
     "STRATA_R512D_LOCAL": "1"
   },
   "reasoning_budget_tokens": 4096,
-  "reasoning_loop_recovery": "stop"
+  "reasoning_loop_recovery": "stop",
+  "reasoning_degeneracy": "wrap"
 }
