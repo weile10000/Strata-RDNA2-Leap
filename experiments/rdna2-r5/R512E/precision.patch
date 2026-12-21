@@ -1,0 +1,145 @@
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -121,6 +121,7 @@
+ #endif
+ 
+ namespace strata::core {
++thread_local bool short_gdn_fp32 = false;
+ namespace {
+ 
+ constexpr float EPS = 1e-6f;
+@@ -1070,7 +1071,7 @@
+ 
+     // ---- mapped staging
+     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+-              mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
++              mapped((T * strata::kernels::kStepCount + 4) * 4, (void**) &h_step_, (void**) &m_step_) &&
+               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
+               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
+               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
+@@ -1229,7 +1230,7 @@
+     }
+     // ---- the device arena: the same sequence counted, then carved
+     auto carve = [&](Bump& b) {
+-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
++        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount + 4);
+         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
+         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
+         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
+@@ -1677,7 +1678,7 @@
+         in_s = df_side_[1];
+         inputs_pending = true;
+     }
+-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
++    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount + 4, in_s);
+     copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
+     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
+     const int32_t* pos_k = pos_ + MT * NH;
+@@ -3743,6 +3744,12 @@
+     for (int t = 0; t < T; ++t) {
+         h_tok_[t] = tokens[t];
+         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
++        // Append one aligned flag vector to the existing graph input copy.
++        if (!t) {
++            int32_t* tail = h_step_ + T * kStepCount;
++            tail[0] = short_gdn_fp32;
++            tail[1] = tail[2] = tail[3] = 0;
++        }
+         const int32_t pos_t = (int32_t) (pos0 + t);
+         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
+         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
+@@ -5571,6 +5578,12 @@
+     for (int t = 0; t < S; ++t) {
+         h_tok_[t] = tokens[t];
+         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
++        // Append one aligned flag vector to the existing graph input copy.
++        if (!t) {
++            int32_t* tail = h_step_ + S * kStepCount;
++            tail[0] = false;
++            tail[1] = tail[2] = tail[3] = 0;
++        }
+         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
+         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;
+         int32_t* pi = pk + (size_t) max_t_ * g.n_head_kv;
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,4 @@
++namespace strata::core { extern thread_local bool short_gdn_fp32; }
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+@@ -20799,6 +20800,11 @@
+                     if (stop_req.load()) { e = "cancelled"; return false; }
+                     pp_exact = false;   // until this window and the drafter's rows are in
+                     int T = (int) std::min<int64_t>(S, b - q);
++                    static const int precision = [] {
++                        const char* v = std::getenv("STRATA_R511_GDN");
++                        return v && !std::strcmp(v, "all") ? 1 : v && !std::strcmp(v, "later") ? 2 : 0;
++                    }();
++
+                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
+                     // one whose graph finds no VRAM is dropped as in decode
+                     if (o.lookup_max_t > 0) {
+@@ -20812,7 +20818,13 @@
+                     drive.d.layers = 0;
+                     drive.d.experts = 0;
+                     drive.d.failed = false;
+-                    if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
++                    const bool ok_short = [&] {
++                        bool& flag = strata::core::short_gdn_fp32;
++                        struct Restore { bool& dst; bool old; ~Restore() { dst = old; } } restore{flag, flag};
++                        flag = precision == 1 || (precision == 2 && q > a);
++                        return ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e);
++                    }();
++                    if (!ok_short || drive.d.failed) {
+                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+                         return false;
+                     }
+@@ -23358,7 +23370,16 @@
+                 else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);   // only candidates the MTP drew
+                 const auto decode_pool_fn = use_mtp && mtp.prob() ? invariant_win_pool_fn : win_pool_fn;
+                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
++                if (![&] {
++                    static const bool precise_decode = [] {
++                        const char* v = std::getenv("STRATA_R512E_DECODE");
++                        return v && std::strcmp(v, "1") == 0;
++                    }();
++                    bool& flag = strata::core::short_gdn_fp32;
++                    struct Restore { bool& dst; bool old; ~Restore() { dst = old; } } restore{flag, flag};
++                    flag = precise_decode;
++                    return ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
++                }() || drive.d.failed) {
+                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
+                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                     return 1;
+--- a/engine/src/kernels/cuda/rdna_prog2.cuh
++++ b/engine/src/kernels/cuda/rdna_prog2.cuh
+@@ -838,8 +838,11 @@
+     constexpr int S = 128, HVN = 32, QK = 2048, C = 8192, RP = 64, NV = p2(2 * T);
+     const u32 col = tid & 127, half = tid >> 7, w4 = wave & 3, qh = STRATA_GDN_QH(head, 16, 32);
+     float s[RP]; float *sp = a.state, *lg = a.lg, *lc = a.lgc; const u32 so = ((half * RP * HVN + head) * S + col) * 4, lo = (u32) head * LC * 1024, ho = ((head * 2 + half) * 4 + w4) * 4096 + lane * 16, ho2 = opq(ho + 2048); _Float16* sh = a.sh; uint4 hf[8];
++    const bool precise = run.T && sld4(run.step + 4 * T).x;
++    if (!precise) {
+ #pragma unroll
+     for (int k = 0; k < 8; ++k) hf[k] = ld<uint4>(sh, k < 4 ? ho : ho2, (k & 3) * 512);
++    }
+     const uint16_t* wr = half ? a.wb : a.wa; const u32 ao = head * 4096 + col * 32; const uint4 g0 = ld<uint4>(wr, ao), g1 = ld<uint4>(wr, ao, 16);
+     const u32 c1 = half ? QK + qh * S + col : qh * S + col, c2 = 2 * QK + head * S + col; const float *wc = a.wconv, *hi = a.hist; const float4 k1 = ld<float4>(wc, c1 * 16), k2 = ld<float4>(wc, c2 * 16);
+     float3 h1 = ld<float3>(hi, c1 * 12), h2 = ld<float3>(hi, c2 * 12);
+@@ -856,10 +859,15 @@
+ #pragma unroll
+         for (int i = 0; i < LN / 2; ++i) pd[i] = 0.f;
+     } else {
++        if (precise) {
++#pragma unroll
++            for (int r = 0; r < RP; ++r) s[r] = ld<float>(sp, so + r * HVN * S * 4);
++        } else {
+ #pragma unroll
+         for (int k = 0; k < 8; ++k) { const u32 w[4] = {hf[k].x, hf[k].y, hf[k].z, hf[k].w};
+ #pragma unroll
+             for (int i = 0; i < 4; ++i) { const H2 h = __builtin_bit_cast(H2, w[i]); s[8 * k + 2 * i] = (float) h.x; s[8 * k + 2 * i + 1] = (float) h.y; } }
++        }
+ #pragma unroll
+         for (int i = 0; i < LN / 2; ++i) pd[i] = (int) half + 2 * i < P ? ld<float>(lg, lo + (half + 2 * i) * 1024 + 512 + col * 4) : 0.f;   // only the kept tokens' slots: a slot past P holds whatever an older window left there (a NaN there times its weight 0 is NaN: gibberish 2026-12-10)
+ #pragma unroll

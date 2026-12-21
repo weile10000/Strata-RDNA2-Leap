@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for patch in ("R57/R57.patch", "R59/fix.patch"):
         git("apply", "--cached", str(HERE / patch))
     git("diff", "--cached", "--exit-code", "fc106643c", "--", "engine")
-    for patch in ("R512B/plan.patch", "R512D/local.patch"):
+    for patch in ("R512E/precision.patch", "R512B/plan.patch", "R512D/local.patch"):
         git("apply", "--cached", str(HERE / patch))
     git("read-tree", "fc106643c")
     for patch in ("R511/candidate.patch", "R512/order.patch"):
