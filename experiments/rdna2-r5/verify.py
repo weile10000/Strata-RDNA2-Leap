@@ -19,11 +19,11 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
     patches = sorted(HERE.glob("R*/*.patch"))
     for patch in patches:
-        git("read-tree", "fc106643c" if patch.parent.name in ("R511", "R512", "R512B", "R512C", "R512D", "R512E", "R512F", "R512G") else BASE)
-        if patch.parent.name == "R512G":
+        git("read-tree", "fc106643c" if patch.parent.name in ("R511", "R512", "R512B", "R512C", "R512D", "R512E", "R512F", "R512G", "R512H") else BASE)
+        if patch.parent.name in ("R512G", "R512H"):
             for dep in ("R512B/plan.patch", "R512D/local.patch"):
                 git("apply", "--cached", str(HERE / dep))
-            if patch.name in ("serial.patch", "wide.patch"):
+            if patch.name in ("serial.patch", "wide.patch", "fast_serial.patch"):
                 git("apply", "--cached", str(HERE / "R512G/token.patch"))
             if patch.name == "wide.patch":
                 git("apply", "--cached", str(HERE / "R512G/serial.patch"))
