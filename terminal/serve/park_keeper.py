@@ -73,25 +73,36 @@ STILL_ACTIVE = 259
 def manifest_sections(folder: str) -> tuple[list[str], dict]:
     """The section names a park-mem.manifest lists ([] when there is none or it is malformed) and its header."""
     try:
-        words = open(os.path.join(folder, MANIFEST), encoding="ascii").read().split()
+        with open(os.path.join(folder, MANIFEST), encoding="ascii") as f:
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
     except (OSError, UnicodeDecodeError):
         return [], {}
-    if len(words) < 7 or words[0] != "strata-park" or words[2] != "tag" or words[4] != "stages":
+    if len(lines) < 4:
+        return [], {}
+    h0, h1, h2 = lines[0].split(), lines[1].split(), lines[2].split()
+    if len(h0) != 2 or h0[0] != "strata-park" or len(h1) != 2 or h1[0] != "tag" or len(h2) != 2 or h2[0] != "stages":
         return [], {}
     try:
-        stages = int(words[5])
+        stages = int(h2[1])
     except ValueError:
         return [], {}
-    names, i = [], 6
-    while i + 3 < len(words) and words[i] == "conv":
-        conv = words[i + 1]
+    names = []
+    ended = False
+    for ln in lines[3:]:
+        w = ln.split()
+        if w == ["end"]:
+            ended = True
+            break
+        # conv <name> <tokens> <parked_unix> [<deep_len> <deep_hash>]
+        if len(w) not in (4, 6) or w[0] != "conv":
+            return [], {}
+        conv = w[1]
         if any(c in conv for c in "/\\:"):
             return [], {}
         names += [f"Local\\strata-park-{conv}-s{s}" for s in range(stages)]
-        i += 4
-    if i >= len(words) or words[i] != "end":
+    if not ended:
         return [], {}
-    return names, {"tag": words[3], "stages": stages}
+    return names, {"tag": h1[1], "stages": stages}
 
 
 class Section:
